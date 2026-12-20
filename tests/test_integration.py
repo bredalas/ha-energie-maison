@@ -42,6 +42,24 @@ async def fake_conso_api(method, url: URL, data):
             d += timedelta(days=1)
         body = {"pas": "P1D", "grandeur": [{"grandeurMetier": "CONS", "unite": "Wh", "points": pts}]}
         return AiohttpClientMockResponse(method, url, json=body)
+    if url.path.endswith("index_consommation"):
+        # Index fournisseur HP/HC relevés en début de journée, disponibles depuis mars 2026
+        first = date(2026, 3, 1)
+        if end <= first:
+            return AiohttpClientMockResponse(method, url, status=400, text="no data")
+        hp_vals, hc_vals = [], []
+        d = max(start, first)
+        while d < end:
+            n = sum(_daily_value(first + timedelta(days=i)) for i in range((d - first).days))
+            hp_vals.append({"d": f"{d.isoformat()}T00:00:00+01:00", "v": str(round(n * 2 / 3))})
+            hc_vals.append({"d": f"{d.isoformat()}T00:00:00+01:00", "v": str(round(n / 3))})
+            d += timedelta(days=1)
+        body = {"contexte": [{"grandeur": [{"grandeurMetier": "CONS", "unite": "Wh", "calendrier": [
+            {"libelleCalendrier": "Calendrier fournisseur", "classeTemporelle": [
+                {"idClasseTemporelle": "HP", "libelleClasseTemporelle": "Heures Pleines", "valeur": hp_vals},
+                {"idClasseTemporelle": "HC", "libelleClasseTemporelle": "Heures Creuses", "valeur": hc_vals},
+            ]}]}]}]}
+        return AiohttpClientMockResponse(method, url, json=body)
     if url.path.endswith("courbe_de_charge_consommation"):
         if start < date(2026, 6, 1):  # courbe activée en juin 2026
             return AiohttpClientMockResponse(method, url, status=400, text="no data")
@@ -70,6 +88,7 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
     await hass.config.async_set_time_zone("Europe/Paris")
     aioclient_mock.get("https://conso.boris.sh/api/consommation_quotidienne", side_effect=fake_conso_api)
     aioclient_mock.get("https://conso.boris.sh/api/courbe_de_charge_consommation", side_effect=fake_conso_api)
+    aioclient_mock.get("https://conso.boris.sh/api/index_consommation", side_effect=fake_conso_api)
     assert await async_setup_component(hass, "http", {})
     assert await async_setup_component(hass, "websocket_api", {})
     # Le paquet du frontend n'est pas installé en test : on le simule
@@ -85,7 +104,7 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
         result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
         assert result["type"] == "form"
         bad = {
-            "enedis_token": "tok", "enedis_prm": "99999999999999", "heures_creuses": "22:00-06:00",
+            "enedis_token": "tok", "enedis_prm": "99999999999999", "heures_creuses": "",
             "grdf_username": "a@b.fr", "grdf_password": "pw", "grdf_pce": "GI 0000 1111 2222 33",
         }
         result = await hass.config_entries.flow.async_configure(result["flow_id"], bad)
@@ -111,7 +130,7 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
         assert float(hass.states.get("sensor.energie_maison_part_heures_creuses").state) == pytest.approx(33.3, abs=0.1)
         hp = float(hass.states.get("sensor.energie_maison_electricite_hp_mois_en_cours").state)
         hc = float(hass.states.get("sensor.energie_maison_electricite_hc_mois_en_cours").state)
-        assert hp + hc == pytest.approx(19 * 10.5, abs=0.05)
+        assert hp + hc == pytest.approx(18 * 10.5, abs=0.05)  # le 19 attend l'index du 20
         assert hass.states.get("sensor.energie_maison_total_dernier_jour") is not None
         assert hass.states.get("sensor.energie_maison_cout_mois_en_cours") is None  # pas de prix
 
@@ -121,7 +140,9 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
         msg = await ws.receive_json()
         assert msg["success"], msg
         assert msg["result"]["series"]["gaz"]["dernier_jour"] == "2026-12-17"
-        assert msg["result"]["courbe_depuis"] is None or msg["result"]["courbe_depuis"] >= "2026-06-01"
+        assert msg["result"]["option_tarifaire"] == "Heures pleines / Heures creuses"
+        assert msg["result"]["mode_hc_hp"] == "automatique"
+        assert not any(msg["result"]["erreurs"].values()), msg["result"]["erreurs"]
 
         # Statistiques long terme
         await async_wait_recording_done(hass)
@@ -143,21 +164,39 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
         result = await hass.config_entries.options.async_init(entry.entry_id)
         result = await hass.config_entries.options.async_configure(
             result["flow_id"],
-            {"heures_creuses": "22:00-06:00", "prix_hp": 0.25, "prix_hc": 0.18, "prix_gaz": 0.11,
+            {"heures_creuses": "", "prix_hp": 0.25, "prix_hc": 0.18, "prix_gaz": 0.11,
              "seuil_tendance": 5, "historique_courbe_mois": 12},
         )
         assert result["type"] == "create_entry"
         await hass.async_block_till_done()
         assert float(hass.states.get("sensor.energie_maison_cout_dernier_jour").state) > 0
 
-        # Rattrapage de l'historique de courbe au fil des mises à jour
+        # Rattrapage de l'historique des index au fil des mises à jour
         for _ in range(4):
             freezer.tick(timedelta(hours=3, minutes=1))
             async_fire_time_changed(hass)
             await hass.async_block_till_done()
         coordinator = entry.runtime_data
-        assert coordinator.raw.get("curve_backfill_done") is True
+        assert coordinator.raw.get("index_backfill_done") is True
+        assert coordinator.raw["index_shift"] == 0
+        assert min(coordinator.series["electricite_hc"]) == "2026-03-01"
+        assert coordinator.series["electricite_hc"]["2026-03-01"] == pytest.approx(3.5)
+
+        # Mode manuel : plages saisies -> courbe de charge
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {"heures_creuses": "22:00-06:00", "seuil_tendance": 5, "historique_courbe_mois": 12},
+        )
+        await hass.async_block_till_done()
+        for _ in range(4):
+            freezer.tick(timedelta(hours=3, minutes=1))
+            async_fire_time_changed(hass)
+            await hass.async_block_till_done()
+        coordinator = entry.runtime_data
+        assert coordinator.manual_hc and coordinator.raw.get("curve_backfill_done") is True
         assert min(coordinator.raw["curve_hc"]) == "2026-06-01"
+        assert hass.states.get("sensor.energie_maison_part_heures_creuses").attributes["mode"] == "manuel"
 
         # Service
         n = len(CALLS)

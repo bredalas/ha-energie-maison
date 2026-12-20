@@ -3,23 +3,25 @@
     "step": {
       "user": {
         "title": "Énergie Maison",
-        "description": "Renseignez l'électricité, le gaz, ou les deux.\n\n**Électricité** : donnez votre accord sur [conso.boris.sh](https://conso.boris.sh) pour obtenir un jeton. Pour le découpage heures creuses / heures pleines, activez aussi la collecte de la courbe de charge dans votre espace client Enedis.\n\n**Gaz** : identifiants de votre espace client GRDF et numéro PCE (14 chiffres, sur votre facture).",
+        "description": "Renseignez l'électricité, le gaz, ou les deux.\n\n**Électricité** : donnez votre accord sur [conso.boris.sh](https://conso.boris.sh) pour obtenir un jeton. Les heures creuses / heures pleines sont détectées automatiquement à partir des index Enedis de votre option tarifaire.\n\n**Gaz** : identifiants de votre espace client GRDF et numéro PCE (14 chiffres, sur votre facture).",
         "data": {
           "enedis_token": "Jeton Conso API",
           "enedis_prm": "PRM du compteur Linky (14 chiffres)",
-          "heures_creuses": "Heures creuses (vide = option Base)",
+          "heures_creuses": "Heures creuses (laisser vide = détection automatique)",
           "grdf_username": "E-mail du compte GRDF",
           "grdf_password": "Mot de passe GRDF",
           "grdf_pce": "Numéro PCE"
         },
         "data_description": {
-          "heures_creuses": "Exemples : 22:00-06:00 ou 01:30-07:30; 12:30-14:30 (indiqué sur votre facture ou votre espace Enedis)"
+          "heures_creuses": "À remplir seulement si la détection automatique ne fonctionne pas, par ex. 22:00-06:00 ou 01:30-07:30; 12:30-14:30. Il faut alors que la courbe de charge soit activée chez Enedis."
         }
       },
       "reauth_confirm": {
         "title": "Nouveau jeton Conso API",
         "description": "Le jeton a été refusé (consentement expiré ?). Refaites le parcours sur conso.boris.sh et collez le nouveau jeton.",
-        "data": { "enedis_token": "Jeton Conso API" }
+        "data": {
+          "enedis_token": "Jeton Conso API"
+        }
       }
     },
     "error": {
@@ -42,9 +44,9 @@
     "step": {
       "init": {
         "title": "Options Énergie Maison",
-        "description": "Prix TTC au kWh, hors abonnement. Laissez vide pour ne pas calculer de coût. Sans heures creuses, le prix HP sert de prix Base.",
+        "description": "Prix TTC au kWh, hors abonnement. Laissez vide pour ne pas calculer de coût. En option Base, le prix HP sert de prix Base.",
         "data": {
-          "heures_creuses": "Heures creuses (vide = option Base)",
+          "heures_creuses": "Heures creuses (laisser vide = détection automatique)",
           "prix_hp": "Prix heures pleines (ou Base)",
           "prix_hc": "Prix heures creuses",
           "prix_gaz": "Prix du gaz",
@@ -53,7 +55,8 @@
         },
         "data_description": {
           "seuil_tendance": "En dessous de cette variation, la tendance est « stable ».",
-          "historique_courbe_mois": "La courbe de charge est récupérée petit à petit (24 mois maximum chez Enedis)."
+          "historique_courbe_mois": "Le découpage HC/HP est récupéré petit à petit, par semaines (24 mois maximum chez Enedis).",
+          "heures_creuses": "À remplir seulement si la détection automatique ne fonctionne pas, par ex. 22:00-06:00 ou 01:30-07:30; 12:30-14:30. Il faut alors que la courbe de charge soit activée chez Enedis."
         }
       }
     },
@@ -66,8 +69,14 @@
       "name": "Mettre à jour",
       "description": "Relance la récupération Enedis et GRDF.",
       "fields": {
-        "forcer_grdf": { "name": "Forcer GRDF", "description": "Se reconnecter à GRDF même si la dernière tentative est récente." },
-        "recalculer_heures_creuses": { "name": "Recalculer HC/HP", "description": "Efface et récupère à nouveau toute la courbe de charge." }
+        "forcer_grdf": {
+          "name": "Forcer GRDF",
+          "description": "Se reconnecter à GRDF même si la dernière tentative est récente."
+        },
+        "recalculer_heures_creuses": {
+          "name": "Recalculer HC/HP",
+          "description": "Efface et récupère à nouveau tout le découpage HC/HP."
+        }
       }
     }
   }

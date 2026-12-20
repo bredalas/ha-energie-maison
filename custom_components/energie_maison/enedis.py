@@ -31,6 +31,7 @@ PARIS = ZoneInfo("Europe/Paris")
 
 TYPE_DAILY = "consommation_quotidienne"
 TYPE_CURVE = "courbe_de_charge_consommation"
+TYPE_INDEX = "index_consommation"
 
 
 class EnedisError(Exception):
@@ -251,6 +252,128 @@ def _day_minutes(day: date, tz: tzinfo) -> int:
 
 
 # --------------------------------------------------------------------------
+# Index par classe temporelle (option tarifaire détectée automatiquement)
+# --------------------------------------------------------------------------
+#
+# Réponse « index_consommation » (Mesure synchrone V2) :
+#   {"contexte": [{"grandeur": [{"grandeurMetier": "CONS", "unite": "Wh",
+#      "calendrier": [{"libelleCalendrier": "Calendrier fournisseur",
+#                      "classeTemporelle": [{"idClasseTemporelle": "HC",
+#                                            "libelleClasseTemporelle": "Heures Creuses",
+#                                            "valeur": [{"d": "...", "v": "12345678"}]}]}],
+#      "cadranTotalisateur": {...}}]}]}
+# Les valeurs sont des index cumulés : la conso d'un jour est une différence.
+
+KIND_HC = "hc"
+KIND_HP = "hp"
+KIND_BASE = "base"
+
+
+def classify(class_id: str, label: str, count: int) -> str:
+    text = f"{class_id} {label}".upper()
+    if count <= 1 or "BASE" in text:
+        return KIND_BASE
+    if "CREUSE" in text or re.search(r"(^|[^A-Z])HC", text) or text.startswith("HC"):
+        return KIND_HC
+    return KIND_HP  # HP, heures pleines, pointe, EJP…
+
+
+def option_name(classes: dict[str, dict[str, str]]) -> str:
+    ids = {c.upper() for c in classes}
+    kinds = {c["kind"] for c in classes.values()}
+    if len(classes) >= 6 or any(k.endswith(("JB", "JW", "JR")) for k in ids):
+        return "Tempo"
+    if kinds == {KIND_BASE}:
+        return "Base"
+    if kinds == {KIND_HC, KIND_HP} and len(classes) == 2:
+        return "Heures pleines / Heures creuses"
+    return " / ".join(c["label"] or cid for cid, c in classes.items())
+
+
+def _calendar_score(cal: dict[str, Any]) -> tuple[int, int]:
+    label = str(cal.get("libelleCalendrier") or "").lower()
+    with_values = sum(1 for c in cal.get("classeTemporelle") or [] if c.get("valeur"))
+    # Le calendrier fournisseur est celui qui est facturé
+    return (1 if "fournisseur" in label else 0, with_values)
+
+
+def parse_index(payload: dict[str, Any]) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    """-> (libellé du calendrier, {id_classe: {label, kind, values: {jour: kWh}}})."""
+    grandeurs: list[dict[str, Any]] = []
+    for ctx in payload.get("contexte") or []:
+        grandeurs += ctx.get("grandeur") or []
+    grandeurs += payload.get("grandeur") or []
+    grandeur = next(
+        (g for g in grandeurs if g.get("calendrier") and str(g.get("grandeurMetier", "CONS")).upper() == "CONS"),
+        None,
+    )
+    if grandeur is None:
+        raise EnedisNoData("Pas d'index par période tarifaire dans la réponse")
+    unit = str(grandeur.get("unite") or "Wh")
+    calendars = [c for c in grandeur["calendrier"] if c.get("classeTemporelle")]
+    if not calendars:
+        raise EnedisNoData("Calendrier tarifaire vide")
+    cal = max(calendars, key=_calendar_score)
+    raw_classes = [c for c in cal["classeTemporelle"] if c.get("valeur")]
+    classes: dict[str, dict[str, Any]] = {}
+    for c in raw_classes:
+        cid = str(c.get("idClasseTemporelle") or c.get("libelleClasseTemporelle") or f"C{len(classes)+1}")
+        label = str(c.get("libelleClasseTemporelle") or cid)
+        values: dict[str, float] = {}
+        for p in c.get("valeur") or []:
+            try:
+                values[str(p["d"])[:10]] = _to_kwh(float(p["v"]), unit)
+            except (KeyError, TypeError, ValueError):
+                continue
+        classes[cid] = {"label": label, "kind": classify(cid, label, len(raw_classes)), "values": values}
+    return cal.get("libelleCalendrier"), classes
+
+
+def index_to_daily(index: dict[str, float], shift: int) -> dict[str, float]:
+    """Index cumulés -> conso par jour.
+
+    shift=0 : la conso du jour J = index(J+1) - index(J) (index relevé en début de journée)
+    shift=1 : la conso du jour J = index(J) - index(J-1) (index relevé en fin de journée)
+    """
+    days = sorted(index)
+    out: dict[str, float] = {}
+    for a, b in zip(days, days[1:]):
+        if (date.fromisoformat(b) - date.fromisoformat(a)).days != 1:
+            continue
+        diff = index[b] - index[a]
+        if diff < 0:  # changement de compteur / remise à zéro
+            continue
+        out[b if shift else a] = round(diff, 4)
+    return out
+
+
+def split_from_index(
+    classes: dict[str, dict[str, Any]], totals: dict[str, float]
+) -> tuple[dict[str, float], dict[str, float], int | None]:
+    """HP/HC par jour à partir des index. Choisit l'alignement qui colle au total quotidien."""
+    best: tuple[float, int, dict[str, float], dict[str, float]] | None = None
+    for shift in (0, 1):
+        hp: dict[str, float] = defaultdict(float)
+        hc: dict[str, float] = defaultdict(float)
+        per_class = {cid: index_to_daily(c["values"], shift) for cid, c in classes.items()}
+        common = set.intersection(*(set(v) for v in per_class.values())) if per_class else set()
+        for cid, daily in per_class.items():
+            target = hc if classes[cid]["kind"] == KIND_HC else hp
+            for d in common:
+                target[d] += daily[d]
+        checked = [d for d in common if d in totals]
+        if not checked:
+            error = float("inf")
+        else:
+            error = sum(abs(hp[d] + hc[d] - totals[d]) for d in checked) / len(checked)
+        if best is None or error < best[0]:
+            best = (error, shift, dict(hp), dict(hc))
+    if best is None:
+        return {}, {}, None
+    return best[2], best[3], best[1]
+
+
+# --------------------------------------------------------------------------
 # Client HTTP
 # --------------------------------------------------------------------------
 
@@ -312,6 +435,13 @@ class ConsoApiClient:
     async def daily(self, start: date, end: date) -> dict[str, float]:
         """kWh par jour sur [start, end[."""
         return parse_daily(await self._get(TYPE_DAILY, start, end))
+
+    async def index(self, start: date, end: date) -> tuple[str | None, dict[str, dict[str, Any]]]:
+        """Index par classe temporelle sur [start, end[."""
+        payload = await self._get(TYPE_INDEX, start, end)
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug("Extrait index : %s", str(payload)[:800])
+        return parse_index(payload)
 
     async def curve(
         self, start: date, end: date, ranges: list[HcRange]

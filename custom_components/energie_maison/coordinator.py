@@ -40,7 +40,16 @@ from .const import (
     SERIES_GAS,
     UPDATE_INTERVAL_HOURS,
 )
-from .enedis import ConsoApiClient, EnedisAuthError, EnedisError, EnedisNoData, parse_hc_ranges
+from .enedis import (
+    KIND_HC,
+    ConsoApiClient,
+    EnedisAuthError,
+    EnedisError,
+    EnedisNoData,
+    option_name,
+    parse_hc_ranges,
+    split_from_index,
+)
 from .grdf import GrdfAuthError, GrdfError, fetch_daily
 from .statistics import async_import_statistics
 
@@ -79,12 +88,14 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self.raw: dict[str, Any] = {}
         self.force_grdf = False
+        self.sensors_have_hc: bool | None = None  # renseigné par la plateforme sensor
 
         self.has_enedis = bool(entry.data.get(CONF_ENEDIS_TOKEN) and entry.data.get(CONF_ENEDIS_PRM))
         self.has_grdf = bool(entry.data.get(CONF_GRDF_USERNAME) and entry.data.get(CONF_GRDF_PCE))
         self.hc_text: str = _opt(entry, CONF_HC_RANGES, DEFAULT_HC_RANGES) or ""
         self.hc_ranges = parse_hc_ranges(self.hc_text)
-        self.has_hc = self.has_enedis and bool(self.hc_ranges)
+        # Plages saisies -> mode manuel (courbe de charge) ; sinon détection automatique (index)
+        self.manual_hc = bool(self.hc_ranges)
         self.prices = Prices(
             hp=_price(entry, CONF_PRICE_HP),
             hc=_price(entry, CONF_PRICE_HC),
@@ -93,7 +104,7 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.threshold = float(_opt(entry, CONF_TREND_THRESHOLD, DEFAULT_TREND_THRESHOLD))
         self.curve_months = int(_opt(entry, CONF_CURVE_HISTORY_MONTHS, DEFAULT_CURVE_HISTORY_MONTHS))
         self.series: dict[str, dict[str, float]] = {}
-        self.errors: dict[str, str | None] = {"enedis": None, "courbe": None, "grdf": None}
+        self.errors: dict[str, str | None] = {"enedis": None, "hc_hp": None, "grdf": None}
 
         self._enedis = (
             ConsoApiClient(
@@ -105,11 +116,42 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else None
         )
 
+    @property
+    def has_hc(self) -> bool:
+        if not self.has_enedis:
+            return False
+        if self.manual_hc:
+            return True
+        classes = self.raw.get("index_classes") or {}
+        return any(c.get("kind") == KIND_HC for c in classes.values())
+
+    @property
+    def option(self) -> str | None:
+        """Option tarifaire détectée (ou saisie)."""
+        if self.manual_hc:
+            return f"Heures creuses saisies : {self.hc_text}"
+        classes = self.raw.get("index_classes") or {}
+        return option_name(classes) if classes else None
+
+    def _split(self) -> tuple[dict[str, float], dict[str, float]]:
+        if self.manual_hc:
+            return self.raw["curve_hp"], self.raw["curve_hc"]
+        index = self.raw.get("index") or {}
+        classes = {
+            cid: {**meta, "values": index.get(cid, {})}
+            for cid, meta in (self.raw.get("index_classes") or {}).items()
+        }
+        if not classes:
+            return {}, {}
+        hp, hc, shift = split_from_index(classes, self.raw[SERIES_ELEC])
+        self.raw["index_shift"] = shift
+        return hp, hc
+
     # ------------------------------------------------------------------ store
 
     async def async_load(self) -> None:
         self.raw = await self._store.async_load() or {}
-        for key in (SERIES_ELEC, "curve_hp", "curve_hc", SERIES_GAS, "gaz_m3"):
+        for key in (SERIES_ELEC, "curve_hp", "curve_hc", SERIES_GAS, "gaz_m3", "index", "index_classes"):
             self.raw.setdefault(key, {})
         # Plages HC modifiées : le découpage doit être refait entièrement
         signature = ";".join(str(r) for r in self.hc_ranges)
@@ -123,10 +165,12 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._store.async_save(self.raw)
 
     async def async_reset_curve(self) -> None:
+        """Efface le découpage HC/HP (courbe et index) pour tout re-télécharger."""
         self.raw["curve_hp"], self.raw["curve_hc"] = {}, {}
-        self.raw.pop("curve_oldest", None)
-        self.raw.pop("curve_backfill_done", None)
-        self.raw.pop("curve_unavailable_at", None)
+        self.raw["index"], self.raw["index_classes"] = {}, {}
+        for prefix in ("curve", "index"):
+            for suffix in ("oldest", "backfill_done", "unavailable_at"):
+                self.raw.pop(f"{prefix}_{suffix}", None)
         await self._save()
 
     # ----------------------------------------------------------------- update
@@ -147,13 +191,15 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.errors["enedis"] = str(err)
                 _LOGGER.warning("Enedis : %s", err)
 
-            if self.has_hc:
-                try:
-                    changed |= await self._update_enedis_curve(today)
-                    self.errors["courbe"] = None
-                except EnedisError as err:
-                    self.errors["courbe"] = str(err)
-                    _LOGGER.warning("Courbe de charge Enedis : %s", err)
+            try:
+                if self.manual_hc:
+                    changed |= await self._update_chunked("curve", today, self._fetch_curve_chunk)
+                else:
+                    changed |= await self._update_chunked("index", today, self._fetch_index_chunk)
+                self.errors["hc_hp"] = None
+            except EnedisError as err:
+                self.errors["hc_hp"] = str(err)
+                _LOGGER.warning("Découpage HC/HP : %s", err)
 
         if self.has_grdf:
             try:
@@ -175,17 +221,25 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 + "; ".join(f"{k}: {v}" for k, v in self.errors.items() if v)
             )
 
-        self.series = build_series(self.raw, self.prices, self.has_hc)
+        split_hp, split_hc = self._split()
+        self.series = build_series(
+            {**self.raw, "curve_hp": split_hp, "curve_hc": split_hc}, self.prices, self.has_hc
+        )
         summary = await self.hass.async_add_executor_job(summarize, self.series, self.threshold)
         if changed or not self.data:
             await async_import_statistics(self.hass, self.series)
         summary["erreurs"] = dict(self.errors)
-        summary["heures_creuses"] = self.hc_text if self.has_hc else None
-        summary["courbe_depuis"] = min(self.raw["curve_hc"]) if self.raw["curve_hc"] else None
-        summary["courbe_indisponible"] = bool(self.raw.get("curve_unavailable_at"))
+        summary["heures_creuses"] = self.hc_text if self.manual_hc else None
+        summary["option_tarifaire"] = self.option
+        summary["mode_hc_hp"] = "manuel" if self.manual_hc else "automatique"
+        summary["calendrier"] = None if self.manual_hc else self.raw.get("index_calendrier")
+        summary["hc_hp_depuis"] = min(split_hc) if split_hc else None
         summary["sources"] = {"enedis": self.has_enedis, "grdf": self.has_grdf, "hc": self.has_hc}
         summary["prix"] = {"hp": self.prices.hp, "hc": self.prices.hc, "gaz": self.prices.gas}
         summary["mis_a_jour"] = dt_util.now().isoformat()
+        if self.sensors_have_hc is False and self.has_hc:
+            # Option HC/HP détectée après la création des capteurs : on recharge
+            self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
         return summary
 
     # ----------------------------------------------------------------- Enedis
@@ -218,6 +272,7 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return True
 
     async def _fetch_curve_chunk(self, start: date, end: date) -> int:
+        """Mode manuel : courbe de charge classée selon les plages saisies."""
         assert self._enedis
         days = await self._enedis.curve(start, end, self.hc_ranges)
         stored = 0
@@ -229,47 +284,89 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 stored += 1
         return stored
 
-    async def _update_enedis_curve(self, today: date) -> bool:
+    async def _fetch_index_chunk(self, start: date, end: date) -> int:
+        """Mode automatique : index par période tarifaire du calendrier fournisseur."""
+        assert self._enedis
+        calendar, classes = await self._enedis.index(start, end)
+        known: dict[str, Any] = self.raw["index_classes"]
+        if known and set(classes) - set(known):
+            _LOGGER.info(
+                "Option tarifaire modifiée (%s -> %s) : l'historique HC/HP est recalculé",
+                ", ".join(known), ", ".join(classes),
+            )
+            self.raw["index"] = {}
+            known.clear()
+            self.raw.pop("index_backfill_done", None)
+            self.raw.pop("index_oldest", None)
+        stored = 0
+        for cid, c in classes.items():
+            known[cid] = {"label": c["label"], "kind": c["kind"]}
+            values = self.raw["index"].setdefault(cid, {})
+            stored += sum(1 for d in c["values"] if d not in values)
+            values.update(c["values"])
+        if calendar:
+            self.raw["index_calendrier"] = calendar
+        return stored if classes else 0
+
+    def _stored_days(self, prefix: str) -> list[str]:
+        if prefix == "curve":
+            return sorted(self.raw["curve_hc"])
+        days: set[str] = set()
+        for values in (self.raw.get("index") or {}).values():
+            days |= set(values)
+        return sorted(days)
+
+    async def _update_chunked(self, prefix: str, today: date, fetch) -> bool:
+        """Récupère les 7-jours récents, puis rattrape l'historique petit à petit."""
         changed = False
-        unavailable = self.raw.get("curve_unavailable_at")
+        unavailable = self.raw.get(f"{prefix}_unavailable_at")
         if unavailable and dt_util.now() - datetime.fromisoformat(unavailable) < timedelta(hours=24):
             return False
 
-        # 1. Jours récents
-        hc_days = self.raw["curve_hc"]
-        last = date.fromisoformat(max(hc_days)) if hc_days else today - timedelta(days=8)
-        start = max(last + timedelta(days=1), today - timedelta(days=28))
+        stored = self._stored_days(prefix)
+        if stored and stored[-1] >= (today - timedelta(days=1)).isoformat() and self.raw.get(f"{prefix}_backfill_done"):
+            return False
+
+        # 1. Jours récents (avec recouvrement d'un jour pour les index)
+        last = date.fromisoformat(stored[-1]) if stored else today - timedelta(days=8)
+        start = max(last if prefix == "index" else last + timedelta(days=1), today - timedelta(days=28))
         try:
             while start < today:
                 end = min(start + timedelta(days=ENEDIS_CURVE_CHUNK_DAYS), today)
-                changed |= await self._fetch_curve_chunk(start, end) > 0
+                changed |= await fetch(start, end) > 0
                 start = end
         except EnedisNoData as err:
-            if not hc_days:
-                self.raw["curve_unavailable_at"] = dt_util.now().isoformat()
+            if not stored:
+                self.raw[f"{prefix}_unavailable_at"] = dt_util.now().isoformat()
                 await self._save()
+                if prefix == "curve":
+                    raise EnedisError(
+                        "Courbe de charge indisponible : activez l'enregistrement de la "
+                        "consommation horaire dans votre espace client Enedis"
+                    ) from err
                 raise EnedisError(
-                    "Courbe de charge indisponible : activez la collecte horaire dans "
-                    "votre espace client Enedis (« Gérer l'accès à mes données »)"
+                    "Enedis ne fournit pas d'index par période tarifaire pour ce compteur. "
+                    "Saisissez vos heures creuses dans les options pour utiliser la courbe de charge."
                 ) from err
-            _LOGGER.debug("Courbe récente pas encore disponible : %s", err)
-        self.raw.pop("curve_unavailable_at", None)
+            _LOGGER.debug("%s récent pas encore disponible : %s", prefix, err)
+        self.raw.pop(f"{prefix}_unavailable_at", None)
 
         # 2. Rattrapage progressif de l'historique
-        if self.raw.get("curve_backfill_done"):
+        if self.raw.get(f"{prefix}_backfill_done"):
             return changed
+        stored = self._stored_days(prefix)
         limit = today - timedelta(days=30 * min(self.curve_months, 24))
-        oldest = date.fromisoformat(
-            self.raw.get("curve_oldest") or (min(hc_days) if hc_days else today.isoformat())
-        )
+        oldest = date.fromisoformat(self.raw.get(f"{prefix}_oldest") or (stored[0] if stored else today.isoformat()))
         empty_in_a_row = 0
         for _ in range(ENEDIS_CURVE_CHUNKS_PER_UPDATE):
             if oldest <= limit:
-                self.raw["curve_backfill_done"] = True
+                self.raw[f"{prefix}_backfill_done"] = True
                 break
             start = max(oldest - timedelta(days=ENEDIS_CURVE_CHUNK_DAYS), limit)
+            # Les index ont besoin du jour d'avant pour calculer une différence
+            end = oldest + timedelta(days=1) if prefix == "index" else oldest
             try:
-                got = await self._fetch_curve_chunk(start, oldest)
+                got = await fetch(start, end)
             except EnedisNoData:
                 got = 0
                 if empty_in_a_row == 0:
@@ -277,18 +374,19 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     day = start
                     while day < oldest:
                         try:
-                            got += await self._fetch_curve_chunk(day, day + timedelta(days=1))
+                            got += await fetch(day, day + timedelta(days=1))
                         except EnedisNoData:
                             pass
                         day += timedelta(days=1)
             changed = True
             oldest = start
-            self.raw["curve_oldest"] = oldest.isoformat()
+            self.raw[f"{prefix}_oldest"] = oldest.isoformat()
             empty_in_a_row = 0 if got else empty_in_a_row + 1
             if empty_in_a_row >= 3:  # avant la mise en service / l'activation
-                self.raw["curve_backfill_done"] = True
+                self.raw[f"{prefix}_backfill_done"] = True
                 break
         return changed
+
 
     # ------------------------------------------------------------------- GRDF
 

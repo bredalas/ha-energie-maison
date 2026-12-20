@@ -19,7 +19,7 @@ CONF_PRICE_GAS = "prix_gaz"
 CONF_TREND_THRESHOLD = "seuil_tendance"
 CONF_CURVE_HISTORY_MONTHS = "historique_courbe_mois"
 
-DEFAULT_HC_RANGES = "22:00-06:00"
+DEFAULT_HC_RANGES = ""  # vide = détection automatique via les index Enedis
 DEFAULT_TREND_THRESHOLD = 5.0
 DEFAULT_CURVE_HISTORY_MONTHS = 12
 MAX_CURVE_HISTORY_MONTHS = 24

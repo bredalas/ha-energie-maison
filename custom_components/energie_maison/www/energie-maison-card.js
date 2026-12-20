@@ -289,7 +289,7 @@ class EnergieMaisonCard extends HTMLElement {
     const errs = Object.entries(this._data.erreurs || {}).filter(([, v]) => v);
     const parts = [];
     if (this._data.mis_a_jour) parts.push(`Mis à jour ${new Date(this._data.mis_a_jour).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })}`);
-    if (this._data.heures_creuses) parts.push(`HC : ${esc(this._data.heures_creuses)}`);
+    if (this._data.option_tarifaire) parts.push(`Option : ${esc(this._data.option_tarifaire)}`);
     const errHtml = errs.map(([k, v]) => `<div class="err">⚠ ${esc(k)} : ${esc(v)}</div>`).join("");
     return `<div class="foot">${parts.join(" · ")}</div>${errHtml}`;
   }

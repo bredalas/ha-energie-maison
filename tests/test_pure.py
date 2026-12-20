@@ -130,3 +130,56 @@ def test_grdf_rows():
     energy, volume = G.parse_daily_rows(rows)
     assert energy == {"2026-12-18": 41.2, "2026-12-19": 22.4}
     assert volume["2026-12-18"] == 3.7
+
+
+def _index_payload(days, hc_part=1 / 3, totals=None, end_of_day=False):
+    """Index cumulés en Wh, calendrier fournisseur HP/HC + calendrier distributeur."""
+    hp_vals, hc_vals, dist = [], [], []
+    hp = hc = 0.0
+    for d in days:
+        total = (totals or {}).get(d, 10.0)
+        if end_of_day:
+            hp += total * (1 - hc_part) * 1000
+            hc += total * hc_part * 1000
+        hp_vals.append({"d": d, "v": str(round(hp))})
+        hc_vals.append({"d": d, "v": str(round(hc))})
+        dist.append({"d": d, "v": "1"})
+        if not end_of_day:
+            hp += total * (1 - hc_part) * 1000
+            hc += total * hc_part * 1000
+    return {"contexte": [{"grandeur": [{"grandeurMetier": "CONS", "unite": "Wh", "calendrier": [
+        {"libelleCalendrier": "Calendrier distributeur", "classeTemporelle": [
+            {"idClasseTemporelle": "HPH", "libelleClasseTemporelle": "Heures pleines saison haute", "valeur": dist},
+            {"idClasseTemporelle": "HCH", "libelleClasseTemporelle": "Heures creuses saison haute", "valeur": dist},
+            {"idClasseTemporelle": "HPB", "libelleClasseTemporelle": "Heures pleines saison basse", "valeur": dist},
+            {"idClasseTemporelle": "HCB", "libelleClasseTemporelle": "Heures creuses saison basse", "valeur": dist}]},
+        {"libelleCalendrier": "Calendrier fournisseur", "classeTemporelle": [
+            {"idClasseTemporelle": "HP", "libelleClasseTemporelle": "Heures Pleines", "valeur": hp_vals},
+            {"idClasseTemporelle": "HC", "libelleClasseTemporelle": "Heures Creuses", "valeur": hc_vals}]},
+    ]}]}]}
+
+
+@pytest.mark.parametrize("end_of_day", [False, True])
+def test_index_split(end_of_day):
+    days = [f"2026-12-{i:02d}" for i in range(1, 11)]
+    totals = {d: 8.0 + i for i, d in enumerate(days)}  # conso différente chaque jour
+    cal, classes = E.parse_index(_index_payload(days, totals=totals, end_of_day=end_of_day))
+    assert cal == "Calendrier fournisseur"
+    assert {k: v["kind"] for k, v in classes.items()} == {"HP": "hp", "HC": "hc"}
+    assert E.option_name(classes) == "Heures pleines / Heures creuses"
+    hp, hc, shift = E.split_from_index(classes, totals)
+    assert shift == (1 if end_of_day else 0)
+    assert hc["2026-12-05"] == pytest.approx(12 / 3, abs=1e-3)
+    assert hp["2026-12-05"] == pytest.approx(12 * 2 / 3, abs=1e-3)
+
+
+def test_index_base_and_tempo():
+    base = {"contexte": [{"grandeur": [{"unite": "Wh", "calendrier": [{"libelleCalendrier": "Calendrier fournisseur",
+            "classeTemporelle": [{"idClasseTemporelle": "BASE", "libelleClasseTemporelle": "Base",
+                                  "valeur": [{"d": "2026-12-01", "v": "100"}]}]}]}]}]}
+    _, classes = E.parse_index(base)
+    assert E.option_name(classes) == "Base" and classes["BASE"]["kind"] == "base"
+    tempo_ids = ["HCJB", "HPJB", "HCJW", "HPJW", "HCJR", "HPJR"]
+    kinds = {i: E.classify(i, "", 6) for i in tempo_ids}
+    assert [kinds[i] for i in tempo_ids] == ["hc", "hp"] * 3
+    assert E.option_name({i: {"kind": k, "label": i} for i, k in kinds.items()}) == "Tempo"

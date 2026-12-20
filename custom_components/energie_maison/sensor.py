@@ -76,6 +76,7 @@ async def async_setup_entry(
             entities.append(ComparisonSensor(c, series, cmp))
     if c.has_hc:
         entities.append(OffPeakShareSensor(c))
+    c.sensors_have_hc = c.has_hc
     entities.append(StatusSensor(c))
     async_add_entities(entities)
 
@@ -212,7 +213,12 @@ class OffPeakShareSensor(_Base):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {"plages": self.coordinator.hc_text}
+        d = self.coordinator.data or {}
+        return {
+            "option_tarifaire": d.get("option_tarifaire"),
+            "mode": d.get("mode_hc_hp"),
+            "calendrier": d.get("calendrier"),
+        }
 
 
 class StatusSensor(_Base):
@@ -238,9 +244,11 @@ class StatusSensor(_Base):
         d = self.coordinator.data or {}
         return {
             "erreurs": {k: v for k, v in (d.get("erreurs") or {}).items() if v} or None,
-            "heures_creuses": d.get("heures_creuses"),
-            "courbe_de_charge_depuis": d.get("courbe_depuis"),
-            "courbe_indisponible": d.get("courbe_indisponible"),
+            "option_tarifaire": d.get("option_tarifaire"),
+            "mode_hc_hp": d.get("mode_hc_hp"),
+            "calendrier": d.get("calendrier"),
+            "heures_creuses_saisies": d.get("heures_creuses"),
+            "hc_hp_depuis": d.get("hc_hp_depuis"),
             "dernier_jour_electricite": self._series(SERIES_ELEC).get("dernier_jour"),
             "dernier_jour_gaz": self._series(SERIES_GAS).get("dernier_jour"),
         }

@@ -15,7 +15,8 @@ Intégration Home Assistant qui rassemble l'**électricité** (compteur Linky, v
 ### Électricité (Enedis)
 1. Allez sur **https://conso.boris.sh**, connectez-vous avec votre compte Enedis et acceptez le partage. Vous obtenez un **jeton**.
 2. Notez votre **PRM** (14 chiffres, sur la facture ou dans l'espace Enedis).
-3. Pour le découpage HC/HP : dans votre espace client Enedis, activez **l'enregistrement de la consommation horaire** (courbe de charge). Sans cela, vous aurez le total quotidien mais pas HC/HP.
+
+Rien à saisir pour les heures creuses : l'option tarifaire est détectée automatiquement (voir plus bas).
 
 Conso API utilise la nouvelle API Enedis « Mesure synchrone V2 ». L'ancienne a été coupée fin novembre 2026.
 
@@ -34,19 +35,19 @@ Ensuite : *Paramètres → Appareils et services → Ajouter une intégration �
 
 Home Assistant 2025.10 ou plus récent est nécessaire.
 
-## Heures creuses
+## Heures creuses / heures pleines : automatique
 
-Indiquez vos plages telles qu'elles figurent sur votre facture :
+Il n'y a **rien à saisir**. Chaque jour, Enedis relève les index de votre compteur pour chaque période de votre option tarifaire, selon le calendrier de votre fournisseur. C'est ce qui sert à la facturation. L'intégration récupère ces index (`index_consommation`) et en déduit :
 
-| Contrat | Saisie |
-|---|---|
-| HC de nuit classique | `22:00-06:00` |
-| HC en deux plages | `01:30-07:30; 12:30-14:30` |
-| Option Base | *(laisser vide)* |
+- votre **option** : Base, Heures pleines / Heures creuses, Tempo… Elle s'affiche dans la carte et dans le capteur `mise_a_jour` ;
+- la conso HP et HC **de chaque jour**, exactement comme sur la facture, même si vos plages changent en cours d'année. Pour Tempo, les trois HC sont regroupées en HC et les trois HP en HP.
 
-Si vous changez les plages dans les options, tout l'historique HC/HP est recalculé.
+L'heure de relevé des index n'est pas documentée. L'intégration teste les deux alignements possibles et garde celui qui retombe sur le total quotidien. Si l'index est relevé en début de journée, le découpage du dernier jour n'arrive que le lendemain.
 
-**Comment le calcul est fait.** Enedis fournit une courbe de charge par pas de 30 minutes. Chaque demi-heure est classée HC ou HP selon son heure de début. Ensuite, la proportion obtenue est appliquée au **relevé quotidien officiel**, si bien que HP + HC = total du jour. Un jour sans courbe complète garde son total, mais n'a pas de découpage HC/HP.
+En option Base, il n'y a pas de découpage, et les capteurs HP/HC ne sont pas créés.
+
+### Mode manuel (secours)
+Si votre compteur ne fournit pas d'index par période, saisissez vos plages dans les options : `22:00-06:00` ou `01:30-07:30; 12:30-14:30`. L'intégration utilise alors la courbe de charge à 30 minutes, qu'il faut activer dans votre espace Enedis (« enregistrement de la consommation horaire »). Chaque demi-heure est classée selon votre saisie, puis le résultat est recalé sur le total officiel. Videz le champ pour revenir au mode automatique.
 
 ## Options
 
@@ -54,7 +55,7 @@ Si vous changez les plages dans les options, tout l'historique HC/HP est recalcu
 
 - **Prix HP, HC, gaz** (€/kWh TTC, hors abonnement). Ils activent les capteurs de coût. En option Base, seul le prix HP compte.
 - **Seuil « stable »** (5 % par défaut). En dessous de cette variation, la tendance est *stable*.
-- **Historique HC/HP** : de 1 à 24 mois. La courbe de charge se récupère par blocs de 7 jours, en douceur : environ 4 mois par mise à jour, toutes les 3 heures.
+- **Historique HC/HP** : de 1 à 24 mois. Il se récupère par blocs de 7 jours, en douceur : environ 4 mois par mise à jour, toutes les 3 heures.
 
 ## Comparaisons
 
@@ -70,7 +71,7 @@ Pour chaque énergie (électricité, HP, HC, gaz, total, coût) :
 
 Les comparaisons se font **jour pour jour** : un jour manquant d'un côté est retiré des deux. On ne compare donc jamais 19 jours à 30. La valeur du capteur est le pourcentage. Les attributs donnent la tendance, les deux périodes, les deux totaux et le nombre de jours comparés. Sans assez d'historique, la valeur reste *inconnue*.
 
-Autres capteurs : `<énergie>_dernier_jour`, `<énergie>_mois_en_cours`, `part_heures_creuses`, et `mise_a_jour` (diagnostic : erreurs, date de début de la courbe).
+Autres capteurs : `<énergie>_dernier_jour`, `<énergie>_mois_en_cours`, `part_heures_creuses`, et `mise_a_jour` (diagnostic : option tarifaire détectée, mode, erreurs).
 
 ## Graphiques
 
