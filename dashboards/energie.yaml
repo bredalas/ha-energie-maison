@@ -1,0 +1,77 @@
+# Tableau de bord « Énergie » : collez ce contenu dans l'éditeur YAML d'un
+# nouveau tableau de bord (⋮ > Modifier > ⋮ > Éditeur de configuration brut).
+title: Énergie
+views:
+  - title: Énergie
+    path: energie
+    icon: mdi:home-lightning-bolt
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          # Carte fournie par l'intégration (chargée automatiquement)
+          - type: custom:energie-maison-card
+            title: Énergie
+            jours: 30
+            grid_options:
+              columns: full
+
+      - type: grid
+        cards:
+          - type: heading
+            heading: Tendances électricité
+          - type: entities
+            entities:
+              - sensor.energie_maison_electricite_vs_mois_precedent
+              - sensor.energie_maison_electricite_vs_annee_precedente
+              - sensor.energie_maison_electricite_7j_vs_7j_precedents
+              - sensor.energie_maison_electricite_mois_dernier_vs_annee_precedente
+              - sensor.energie_maison_electricite_annee_vs_annee_precedente
+              - sensor.energie_maison_part_heures_creuses
+
+          - type: heading
+            heading: Tendances gaz
+          - type: entities
+            entities:
+              - sensor.energie_maison_gaz_vs_mois_precedent
+              - sensor.energie_maison_gaz_vs_annee_precedente
+              - sensor.energie_maison_gaz_7j_vs_7j_precedents
+              - sensor.energie_maison_gaz_annee_vs_annee_precedente
+
+          # Graphiques natifs Home Assistant sur les statistiques importées
+          - type: statistics-graph
+            title: HP / HC par jour
+            chart_type: bar
+            period: day
+            days_to_show: 30
+            stat_types: [change]
+            entities:
+              - entity: energie_maison:electricite_hp
+                name: Heures pleines
+              - entity: energie_maison:electricite_hc
+                name: Heures creuses
+
+          - type: statistics-graph
+            title: Électricité et gaz par mois
+            chart_type: bar
+            period: month
+            days_to_show: 730
+            stat_types: [change]
+            entities:
+              - entity: energie_maison:electricite
+                name: Électricité
+              - entity: energie_maison:gaz
+                name: Gaz
+
+          - type: markdown
+            title: Résumé
+            content: >-
+              {% set s = 'sensor.energie_maison_' %}
+              {% for k, nom in [('electricite','⚡ Électricité'), ('gaz','🔥 Gaz')] %}
+              {% set e = states(s ~ k ~ '_vs_annee_precedente') %}
+              {% if e not in ['unknown','unavailable'] %}
+              **{{ nom }}** : {{ states(s ~ k ~ '_mois_en_cours') }} kWh ce mois-ci,
+              {{ '%+.1f' | format(e | float) }} % par rapport à la même période l'an dernier
+              ({{ state_attr(s ~ k ~ '_vs_annee_precedente', 'tendance') }}).
+              {% endif %}
+              {% endfor %}

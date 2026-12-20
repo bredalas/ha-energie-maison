@@ -1,0 +1,74 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Énergie Maison",
+        "description": "Renseignez l'électricité, le gaz, ou les deux.\n\n**Électricité** : donnez votre accord sur [conso.boris.sh](https://conso.boris.sh) pour obtenir un jeton. Pour le découpage heures creuses / heures pleines, activez aussi la collecte de la courbe de charge dans votre espace client Enedis.\n\n**Gaz** : identifiants de votre espace client GRDF et numéro PCE (14 chiffres, sur votre facture).",
+        "data": {
+          "enedis_token": "Jeton Conso API",
+          "enedis_prm": "PRM du compteur Linky (14 chiffres)",
+          "heures_creuses": "Heures creuses (vide = option Base)",
+          "grdf_username": "E-mail du compte GRDF",
+          "grdf_password": "Mot de passe GRDF",
+          "grdf_pce": "Numéro PCE"
+        },
+        "data_description": {
+          "heures_creuses": "Exemples : 22:00-06:00 ou 01:30-07:30; 12:30-14:30 (indiqué sur votre facture ou votre espace Enedis)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Nouveau jeton Conso API",
+        "description": "Le jeton a été refusé (consentement expiré ?). Refaites le parcours sur conso.boris.sh et collez le nouveau jeton.",
+        "data": { "enedis_token": "Jeton Conso API" }
+      }
+    },
+    "error": {
+      "no_source": "Renseignez au moins l'électricité ou le gaz.",
+      "invalid_hc": "Format attendu : 22:00-06:00 ou 01:30-07:30; 12:30-14:30",
+      "invalid_prm": "Le PRM doit faire 14 chiffres et le jeton est obligatoire.",
+      "enedis_auth": "Jeton refusé ou sans accès à ce PRM.",
+      "enedis_unreachable": "Conso API ne répond pas, réessayez plus tard.",
+      "grdf_incomplete": "E-mail, mot de passe et PCE sont tous nécessaires pour le gaz.",
+      "grdf_auth": "Connexion GRDF refusée : vérifiez e-mail et mot de passe.",
+      "grdf_unreachable": "Le site GRDF ne répond pas, réessayez plus tard."
+    },
+    "abort": {
+      "already_configured": "Déjà configuré.",
+      "single_instance_allowed": "Déjà configuré.",
+      "reauth_successful": "Jeton mis à jour."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Options Énergie Maison",
+        "description": "Prix TTC au kWh, hors abonnement. Laissez vide pour ne pas calculer de coût. Sans heures creuses, le prix HP sert de prix Base.",
+        "data": {
+          "heures_creuses": "Heures creuses (vide = option Base)",
+          "prix_hp": "Prix heures pleines (ou Base)",
+          "prix_hc": "Prix heures creuses",
+          "prix_gaz": "Prix du gaz",
+          "seuil_tendance": "Seuil « stable » (± %)",
+          "historique_courbe_mois": "Historique HC/HP à récupérer"
+        },
+        "data_description": {
+          "seuil_tendance": "En dessous de cette variation, la tendance est « stable ».",
+          "historique_courbe_mois": "La courbe de charge est récupérée petit à petit (24 mois maximum chez Enedis)."
+        }
+      }
+    },
+    "error": {
+      "invalid_hc": "Format attendu : 22:00-06:00 ou 01:30-07:30; 12:30-14:30"
+    }
+  },
+  "services": {
+    "mettre_a_jour": {
+      "name": "Mettre à jour",
+      "description": "Relance la récupération Enedis et GRDF.",
+      "fields": {
+        "forcer_grdf": { "name": "Forcer GRDF", "description": "Se reconnecter à GRDF même si la dernière tentative est récente." },
+        "recalculer_heures_creuses": { "name": "Recalculer HC/HP", "description": "Efface et récupère à nouveau toute la courbe de charge." }
+      }
+    }
+  }
+}

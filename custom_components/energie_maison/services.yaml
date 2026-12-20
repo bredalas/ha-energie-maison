@@ -1,0 +1,10 @@
+mettre_a_jour:
+  fields:
+    forcer_grdf:
+      default: false
+      selector:
+        boolean:
+    recalculer_heures_creuses:
+      default: false
+      selector:
+        boolean:

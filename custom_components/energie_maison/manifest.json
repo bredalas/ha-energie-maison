@@ -1,0 +1,14 @@
+{
+  "domain": "energie_maison",
+  "name": "Énergie Maison",
+  "codeowners": ["@bredalas"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "recorder", "websocket_api"],
+  "documentation": "https://github.com/bredalas/ha-energie-maison",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/bredalas/ha-energie-maison/issues",
+  "requirements": ["pygazpar==1.4.0"],
+  "single_config_entry": true,
+  "version": "1.0.0"
+}

@@ -1,0 +1,165 @@
+"""Test de bout en bout dans un vrai Home Assistant (API simulées)."""
+from __future__ import annotations
+
+from datetime import date, datetime, time, timedelta
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import pytest
+from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.core import HomeAssistant
+from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
+from pytest_homeassistant_custom_component.components.recorder.common import (
+    async_wait_recording_done,
+)
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMockResponse
+from yarl import URL
+
+import custom_components.energie_maison.config_flow  # noqa: F401,E402
+import custom_components.energie_maison.coordinator  # noqa: F401,E402
+
+DOMAIN = "energie_maison"
+PARIS = ZoneInfo("Europe/Paris")
+CALLS: list[str] = []
+
+
+def _daily_value(d: date) -> float:
+    return 10000 + (500 if d.year == 2026 else 0)  # Wh
+
+
+async def fake_conso_api(method, url: URL, data):
+    q = url.query
+    start, end = date.fromisoformat(q["dateDebut"]), date.fromisoformat(q["dateFin"])
+    CALLS.append(url.path)
+    if q.get("pointId") != "12345678901234":
+        return AiohttpClientMockResponse(method, url, status=401, text="nope")
+    if url.path.endswith("consommation_quotidienne"):
+        pts = []
+        d = start
+        while d < end:
+            pts.append({"v": str(_daily_value(d)), "d": d.isoformat()})
+            d += timedelta(days=1)
+        body = {"pas": "P1D", "grandeur": [{"grandeurMetier": "CONS", "unite": "Wh", "points": pts}]}
+        return AiohttpClientMockResponse(method, url, json=body)
+    if url.path.endswith("courbe_de_charge_consommation"):
+        if start < date(2026, 6, 1):  # courbe activée en juin 2026
+            return AiohttpClientMockResponse(method, url, status=400, text="no data")
+        pts = []
+        t = datetime.combine(start, time(), PARIS)
+        stop = datetime.combine(end, time(), PARIS)
+        while t < stop:
+            t += timedelta(minutes=30)
+            pts.append({"v": "1000", "d": t.isoformat()})
+        body = {"pas": "PT30M", "grandeur": [{"grandeurMetier": "CONS", "unite": "W", "points": pts}]}
+        return AiohttpClientMockResponse(method, url, json=body)
+    return AiohttpClientMockResponse(method, url, status=404)
+
+
+def fake_grdf(user, pwd, pce, start, end):
+    energy = {}
+    d = start
+    while d <= min(end, date(2026, 12, 17)):
+        energy[d.isoformat()] = 40.0 if d.year == 2026 else 50.0
+        d += timedelta(days=1)
+    return energy, {k: v / 11 for k, v in energy.items()}
+
+
+@pytest.mark.freeze_time("2026-12-20 13:00:00+00:00")
+async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integrations, aioclient_mock, hass_ws_client, freezer) -> None:
+    await hass.config.async_set_time_zone("Europe/Paris")
+    aioclient_mock.get("https://conso.boris.sh/api/consommation_quotidienne", side_effect=fake_conso_api)
+    aioclient_mock.get("https://conso.boris.sh/api/courbe_de_charge_consommation", side_effect=fake_conso_api)
+    assert await async_setup_component(hass, "http", {})
+    assert await async_setup_component(hass, "websocket_api", {})
+    # Le paquet du frontend n'est pas installé en test : on le simule
+    from homeassistant.components.frontend import DATA_EXTRA_MODULE_URL
+
+    hass.data[DATA_EXTRA_MODULE_URL] = set()
+    hass.config.components.add("frontend")
+
+    with patch("custom_components.energie_maison.config_flow.fetch_daily", side_effect=fake_grdf), patch(
+        "custom_components.energie_maison.coordinator.fetch_daily", side_effect=fake_grdf
+    ), patch("custom_components.energie_maison.enedis.asyncio.sleep"):
+        # Mauvais PRM -> erreur de jeton
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+        assert result["type"] == "form"
+        bad = {
+            "enedis_token": "tok", "enedis_prm": "99999999999999", "heures_creuses": "22:00-06:00",
+            "grdf_username": "a@b.fr", "grdf_password": "pw", "grdf_pce": "GI 0000 1111 2222 33",
+        }
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], bad)
+        assert result["errors"] == {"enedis_token": "enedis_auth"}
+
+        good = {**bad, "enedis_prm": "12345 678 901234"}
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], good)
+        assert result["type"] == "create_entry", result
+        assert result["data"]["enedis_prm"] == "12345678901234"
+        await hass.async_block_till_done()
+
+        entry = hass.config_entries.async_entries(DOMAIN)[0]
+        assert entry.state.value == "loaded"
+
+        # Valeurs
+        st = hass.states.get("sensor.energie_maison_electricite_dernier_jour")
+        assert float(st.state) == 10.5 and st.attributes["jour"] == "2026-12-19"
+        st = hass.states.get("sensor.energie_maison_electricite_vs_annee_precedente")
+        assert float(st.state) == 5.0 and st.attributes["tendance"] == "stable"
+        st = hass.states.get("sensor.energie_maison_gaz_annee_vs_annee_precedente")
+        assert float(st.state) == -20.0 and st.attributes["tendance"] == "baisse"
+        assert st.attributes["icon"] == "mdi:trending-down"
+        assert float(hass.states.get("sensor.energie_maison_part_heures_creuses").state) == pytest.approx(33.3, abs=0.1)
+        hp = float(hass.states.get("sensor.energie_maison_electricite_hp_mois_en_cours").state)
+        hc = float(hass.states.get("sensor.energie_maison_electricite_hc_mois_en_cours").state)
+        assert hp + hc == pytest.approx(19 * 10.5, abs=0.05)
+        assert hass.states.get("sensor.energie_maison_total_dernier_jour") is not None
+        assert hass.states.get("sensor.energie_maison_cout_mois_en_cours") is None  # pas de prix
+
+        # Données de la carte
+        ws = await hass_ws_client(hass)
+        await ws.send_json({"id": 1, "type": "energie_maison/data"})
+        msg = await ws.receive_json()
+        assert msg["success"], msg
+        assert msg["result"]["series"]["gaz"]["dernier_jour"] == "2026-12-17"
+        assert msg["result"]["courbe_depuis"] is None or msg["result"]["courbe_depuis"] >= "2026-06-01"
+
+        # Statistiques long terme
+        await async_wait_recording_done(hass)
+        stats = await hass.async_add_executor_job(
+            statistics_during_period,
+            hass,
+            datetime(2026, 12, 1, tzinfo=PARIS),
+            None,
+            {"energie_maison:electricite", "energie_maison:electricite_hc", "energie_maison:gaz"},
+            "day",
+            None,
+            {"change"},
+        )
+        assert len(stats["energie_maison:electricite"]) == 19
+        assert stats["energie_maison:electricite"][0]["change"] == pytest.approx(10.5)
+        assert len(stats["energie_maison:gaz"]) == 17
+
+        # Options : prix -> capteurs de coût
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {"heures_creuses": "22:00-06:00", "prix_hp": 0.25, "prix_hc": 0.18, "prix_gaz": 0.11,
+             "seuil_tendance": 5, "historique_courbe_mois": 12},
+        )
+        assert result["type"] == "create_entry"
+        await hass.async_block_till_done()
+        assert float(hass.states.get("sensor.energie_maison_cout_dernier_jour").state) > 0
+
+        # Rattrapage de l'historique de courbe au fil des mises à jour
+        for _ in range(4):
+            freezer.tick(timedelta(hours=3, minutes=1))
+            async_fire_time_changed(hass)
+            await hass.async_block_till_done()
+        coordinator = entry.runtime_data
+        assert coordinator.raw.get("curve_backfill_done") is True
+        assert min(coordinator.raw["curve_hc"]) == "2026-06-01"
+
+        # Service
+        n = len(CALLS)
+        await hass.services.async_call(DOMAIN, "mettre_a_jour", {"forcer_grdf": True}, blocking=True)
+        assert len(CALLS) >= n
