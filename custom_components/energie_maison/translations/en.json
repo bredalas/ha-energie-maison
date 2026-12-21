@@ -44,26 +44,33 @@
     "step": {
       "init": {
         "title": "Options Énergie Maison",
-        "description": "Prix TTC au kWh, hors abonnement. Laissez vide pour ne pas calculer de coût. En option Base, le prix HP sert de prix Base.",
+        "description": "Plages d'heures creuses automatiques : créez un compte gratuit sur www.v2.myelectricaldata.fr, donnez votre accord Enedis, puis copiez ici l'identifiant et la clé affichés dans « Mon compte ». Les plages de votre compteur sont alors relues chaque jour (y compris les changements été / hiver).\n\nPrix TTC au kWh, hors abonnement : laissez vide pour ne pas calculer de coût.",
         "data": {
-          "heures_creuses": "Plages d'heures creuses (pour l'affichage)",
+          "heures_creuses": "Plages d'heures creuses (si non récupérées automatiquement)",
           "prix_hp": "Prix heures pleines (ou Base)",
           "prix_hc": "Prix heures creuses",
           "prix_gaz": "Prix du gaz",
           "seuil_tendance": "Seuil « stable » (± %)",
           "historique_courbe_mois": "Historique HC/HP à récupérer",
-          "hc_hp_par_courbe": "Calculer HP/HC avec la courbe de charge"
+          "hc_hp_par_courbe": "Calculer HP/HC avec la courbe de charge",
+          "med_client_id": "Identifiant MyElectricalData (client_id)",
+          "med_client_secret": "Clé MyElectricalData (client_secret)"
         },
         "data_description": {
           "seuil_tendance": "En dessous de cette variation, la tendance est « stable ».",
           "historique_courbe_mois": "Le découpage HC/HP est récupéré petit à petit, par semaines (24 mois maximum chez Enedis).",
           "heures_creuses": "Telles qu'indiquées sur votre facture ou votre espace Enedis, par ex. 22:00-06:00 ou 01:30-07:30; 12:30-14:30. Elles servent à afficher la période en cours et ses horaires ; le calcul HP/HC reste automatique. Laisser vide si vous êtes en Base.",
-          "hc_hp_par_courbe": "Seulement si la détection automatique ne marche pas pour votre compteur : utilise vos plages et la courbe de charge (à activer chez Enedis)."
+          "hc_hp_par_courbe": "Seulement si la détection automatique ne marche pas pour votre compteur : utilise vos plages et la courbe de charge (à activer chez Enedis).",
+          "med_client_id": "Facultatif : pour récupérer automatiquement vos plages d'heures creuses."
         }
       }
     },
     "error": {
-      "invalid_hc": "Format attendu : 22:00-06:00 ou 01:30-07:30; 12:30-14:30"
+      "invalid_hc": "Format attendu : 22:00-06:00 ou 01:30-07:30; 12:30-14:30",
+      "med_incomplete": "L'identifiant et la clé sont tous les deux nécessaires.",
+      "med_auth": "MyElectricalData refuse cet identifiant ou cette clé, ou n'a pas d'accord Enedis pour ce PRM.",
+      "med_unreachable": "MyElectricalData ne répond pas, réessayez plus tard.",
+      "med_no_prm": "Il faut d'abord configurer l'électricité (PRM)."
     }
   },
   "services": {

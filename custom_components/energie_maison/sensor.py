@@ -77,6 +77,7 @@ async def async_setup_entry(
     if c.has_hc:
         entities.append(OffPeakShareSensor(c))
     c.sensors_have_hc = c.has_hc
+    c.sensors_have_ranges = bool(c.hc_ranges)
     if c.hc_ranges:
         entities.append(TariffPeriodSensor(c))
     entities.append(StatusSensor(c))
@@ -255,6 +256,7 @@ class TariffPeriodSensor(_Base):
             "plages_hc": [f"{p['debut']}-{p['fin']}" for p in plages],
             "plages": plages,
             "heures_creuses_par_jour": round(sum(p["minutes"] for p in plages) / 60, 2),
+            "source": (self.coordinator.data or {}).get("source_plages"),
         }
 
 

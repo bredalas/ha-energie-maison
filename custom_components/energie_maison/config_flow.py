@@ -31,6 +31,8 @@ from .const import (
     CONF_GRDF_USERNAME,
     CONF_HC_BY_CURVE,
     CONF_HC_RANGES,
+    CONF_MED_CLIENT_ID,
+    CONF_MED_CLIENT_SECRET,
     CONF_PRICE_GAS,
     CONF_PRICE_HC,
     CONF_PRICE_HP,
@@ -44,6 +46,7 @@ from .const import (
 )
 from .enedis import ConsoApiClient, EnedisAuthError, EnedisError, EnedisNoData, parse_hc_ranges
 from .grdf import GrdfAuthError, GrdfError, fetch_daily
+from .med import MedAuthError, MedClient, MedError, offpeak_from_contract
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -178,6 +181,25 @@ class EnergieMaisonOptionsFlow(OptionsFlow):
                 parse_hc_ranges(user_input.get(CONF_HC_RANGES))
             except ValueError:
                 errors[CONF_HC_RANGES] = "invalid_hc"
+            med_id = (user_input.get(CONF_MED_CLIENT_ID) or "").strip()
+            med_secret = (user_input.get(CONF_MED_CLIENT_SECRET) or "").strip()
+            if med_id or med_secret:
+                if not (med_id and med_secret):
+                    errors[CONF_MED_CLIENT_SECRET] = "med_incomplete"
+                elif not self.config_entry.data.get(CONF_ENEDIS_PRM):
+                    errors[CONF_MED_CLIENT_ID] = "med_no_prm"
+                else:
+                    client = MedClient(async_get_clientsession(self.hass), med_id, med_secret)
+                    try:
+                        payload = await client.contract(self.config_entry.data[CONF_ENEDIS_PRM])
+                    except MedAuthError:
+                        errors[CONF_MED_CLIENT_SECRET] = "med_auth"
+                    except MedError as err:
+                        _LOGGER.warning("Test MyElectricalData : %s", err)
+                        errors["base"] = "med_unreachable"
+                    else:
+                        found, _ = offpeak_from_contract(payload, dt_util.now().date())
+                        _LOGGER.info("Plages lues dans le contrat Enedis : %s", found)
             if not errors:
                 return self.async_create_entry(data=user_input)
 
@@ -190,6 +212,8 @@ class EnergieMaisonOptionsFlow(OptionsFlow):
         schema = vol.Schema(
             {
                 vol.Optional(CONF_HC_RANGES, description=opt(CONF_HC_RANGES, DEFAULT_HC_RANGES)): TEXT,
+                vol.Optional(CONF_MED_CLIENT_ID, description=opt(CONF_MED_CLIENT_ID)): TEXT,
+                vol.Optional(CONF_MED_CLIENT_SECRET, description=opt(CONF_MED_CLIENT_SECRET)): PASSWORD,
                 vol.Optional(
                     CONF_HC_BY_CURVE, default=bool(cur.get(CONF_HC_BY_CURVE, False))
                 ): BooleanSelector(),

@@ -515,7 +515,7 @@ class EnergieMaisonHcCard extends HTMLElement {
           ${list(plages, cHc, "Heures creuses")}
           ${list(hpSlots, cHp, "Heures pleines")}
         </div>
-        <div class="foot">${dur(totalHc)} d'heures creuses par jour</div>`;
+        <div class="foot">${dur(totalHc)} d'heures creuses par jour${a.source ? ` · plages : ${esc(a.source)}` : ""}</div>`;
     }
     this.shadowRoot.innerHTML = `<style>${HC_STYLE}</style>
       <ha-card>${this._config.title ? `<div class="head">${esc(this._config.title)}</div>` : ""}

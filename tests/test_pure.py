@@ -12,7 +12,7 @@ PKG = Path(__file__).parents[1] / "custom_components" / "energie_maison"
 pkg = types.ModuleType("em")
 pkg.__path__ = [str(PKG)]
 sys.modules["em"] = pkg
-for name in ("const", "enedis", "analysis", "grdf"):
+for name in ("const", "enedis", "analysis", "grdf", "med"):
     spec = importlib.util.spec_from_file_location(f"em.{name}", PKG / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[f"em.{name}"] = mod
@@ -21,6 +21,7 @@ for name in ("const", "enedis", "analysis", "grdf"):
 from em import analysis as A  # noqa: E402
 from em import enedis as E  # noqa: E402
 from em import grdf as G  # noqa: E402
+from em import med as M  # noqa: E402
 from em.const import CMP_LAST_MONTH_YOY, CMP_MONTH, CMP_MONTH_YOY, CMP_WEEK, CMP_YEAR  # noqa: E402
 
 
@@ -210,3 +211,19 @@ def test_merge_and_next_change():
     assert E.next_change(dt(2026, 12, 21, 15, 0, tzinfo=E.PARIS), r) == dt(2026, 12, 22, 1, 30, tzinfo=E.PARIS)
     assert E.is_off_peak(dt(2026, 12, 21, 13, 0, tzinfo=E.PARIS), r)
     assert E.next_change(now, []) is None
+
+
+def test_med_offpeak_formats():
+    winter_day, summer_day = date(2026, 12, 21), date(2027, 6, 1)
+    contract = {"data": {"situation_contrat": [{"segment": "C5"}],
+                         "comptage": {"relais": {"plageHeuresCreuses": "HC (00H50-06H50;14H20-16H20)"}}}}
+    text, raw = M.offpeak_from_contract(contract, winter_day)
+    assert text == "00:50-06:50; 14:20-16:20" and raw.startswith("HC")
+    assert [str(r) for r in E.parse_hc_ranges(text)] == ["00:50-06:50", "14:20-16:20"]
+    assert M.offpeak_from_value("HC (22H00-6H00)", winter_day) == "22:00-06:00"
+    seasonal = {"hiver": "HC (21H30-03H30;12H00-14H00)", "ete": "HC (23H00-04H00;11H00-14H00)"}
+    assert M.offpeak_from_value(seasonal, winter_day) == "21:30-03:30; 12:00-14:00"
+    assert M.offpeak_from_value(seasonal, summer_day) == "23:00-04:00; 11:00-14:00"
+    old = {"customer": {"usage_points": [{"contracts": {"offpeak_hours": "HC (22H30-6H30)"}}]}}
+    assert M.offpeak_from_contract(old, winter_day)[0] == "22:30-06:30"
+    assert M.offpeak_from_contract({"data": {"comptage": {}}}, winter_day)[0] is None
