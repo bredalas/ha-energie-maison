@@ -46,6 +46,30 @@ class EnedisNoData(EnedisError):
     """Pas de données pour la période (ex. courbe de charge non activée)."""
 
 
+class EnedisBlocked(EnedisError):
+    """Requête refusée par la protection anti-abus de Conso API (temporaire)."""
+
+
+def describe_error(status: int, text: str) -> tuple[str, bool]:
+    """Message lisible pour une réponse en erreur -> (message, page HTML ?)."""
+    body = (text or "").strip()
+    if body.startswith("<") or "<html" in body[:500].lower():
+        title = re.search(r"<title[^>]*>(.*?)</title>", body, re.S | re.I)
+        label = re.sub(r"\s+", " ", title.group(1)).strip() if title else "page d'erreur"
+        if "cloudflare" in body.lower():
+            label += " – protection Cloudflare de Conso API"
+        return f"HTTP {status} : {label}", True
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return f"HTTP {status} : {body[:150]}", False
+    if isinstance(data, dict):
+        for key in ("message", "error_description", "error", "detail"):
+            if data.get(key):
+                return f"HTTP {status} : {str(data[key])[:150]}", False
+    return f"HTTP {status} : {body[:150]}", False
+
+
 # --------------------------------------------------------------------------
 # Heures creuses
 # --------------------------------------------------------------------------
@@ -397,7 +421,7 @@ class ConsoApiClient:
             "Accept": "application/json",
             "User-Agent": "home-assistant-energie-maison",
         }
-        async with self._lock:  # une requête à la fois, ~3 req/s max
+        async with self._lock:  # une requête à la fois, 1 par seconde
             for attempt in range(3):
                 try:
                     async with self._session.get(
@@ -414,22 +438,28 @@ class ConsoApiClient:
                     await asyncio.sleep(2 * (attempt + 1))
                     continue
                 finally:
-                    await asyncio.sleep(0.35)
+                    await asyncio.sleep(1.0)
 
                 if status == 200:
                     try:
                         return json.loads(text)
                     except ValueError as err:
                         raise EnedisError("Réponse JSON invalide") from err
+                message, is_html = describe_error(status, text)
+                if is_html and status in (403, 429, 503, 520, 521, 522, 524):
+                    # Page d'erreur du pare-feu, pas de l'API : on ne réessaie pas tout de suite
+                    raise EnedisBlocked(message)
+                if status == 429:
+                    raise EnedisBlocked(message)
                 if status in (401, 403):
-                    raise EnedisAuthError(text[:200])
+                    raise EnedisAuthError(message)
                 if status in (400, 404):
                     # 400 : pas de données (courbe non activée, dates hors historique…)
-                    raise EnedisNoData(f"{status} {text[:200]}")
-                if status in (429, 500, 502, 503, 504) and attempt < 2:
+                    raise EnedisNoData(message)
+                if status in (500, 502, 503, 504) and attempt < 2:
                     await asyncio.sleep(5 * (attempt + 1))
                     continue
-                raise EnedisError(f"HTTP {status} : {text[:200]}")
+                raise EnedisError(message)
         raise EnedisError("Échec après plusieurs tentatives")
 
     async def daily(self, start: date, end: date) -> dict[str, float]:

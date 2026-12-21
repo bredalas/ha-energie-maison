@@ -114,7 +114,12 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
         result = await hass.config_entries.flow.async_configure(result["flow_id"], good)
         assert result["type"] == "create_entry", result
         assert result["data"]["enedis_prm"] == "12345678901234"
-        await hass.async_block_till_done()
+        # La configuration se termine avec 13 mois d'électricité, sans gaz ni rattrapage
+        entry = hass.config_entries.async_entries(DOMAIN)[0]
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert min(entry.runtime_data.raw["electricite"]) <= "2024-01-01"
+        assert entry.runtime_data.raw.get("elec_history_done") and entry.runtime_data.raw.get("gaz_history_done")
+        assert entry.runtime_data.raw["gaz"]
 
         entry = hass.config_entries.async_entries(DOMAIN)[0]
         assert entry.state.value == "loaded"
@@ -168,14 +173,14 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
              "seuil_tendance": 5, "historique_courbe_mois": 12},
         )
         assert result["type"] == "create_entry"
-        await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
         assert float(hass.states.get("sensor.energie_maison_cout_dernier_jour").state) > 0
 
         # Rattrapage de l'historique des index au fil des mises à jour
-        for _ in range(4):
+        for _ in range(8):
             freezer.tick(timedelta(hours=3, minutes=1))
             async_fire_time_changed(hass)
-            await hass.async_block_till_done()
+            await hass.async_block_till_done(wait_background_tasks=True)
         coordinator = entry.runtime_data
         assert coordinator.raw.get("index_backfill_done") is True
         assert coordinator.raw["index_shift"] == 0
@@ -188,11 +193,11 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
             result["flow_id"],
             {"heures_creuses": "22:00-06:00", "seuil_tendance": 5, "historique_courbe_mois": 12},
         )
-        await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
         for _ in range(4):
             freezer.tick(timedelta(hours=3, minutes=1))
             async_fire_time_changed(hass)
-            await hass.async_block_till_done()
+            await hass.async_block_till_done(wait_background_tasks=True)
         coordinator = entry.runtime_data
         assert coordinator.manual_hc and coordinator.raw.get("curve_backfill_done") is True
         assert min(coordinator.raw["curve_hc"]) == "2026-06-01"

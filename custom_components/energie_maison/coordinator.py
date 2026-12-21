@@ -35,6 +35,7 @@ from .const import (
     ENEDIS_DAILY_CHUNK_DAYS,
     ENEDIS_DAILY_HISTORY_DAYS,
     GRDF_HISTORY_DAYS,
+    LIGHT_HISTORY_DAYS,
     GRDF_MIN_HOURS_BETWEEN_LOGINS,
     SERIES_ELEC,
     SERIES_GAS,
@@ -44,6 +45,7 @@ from .enedis import (
     KIND_HC,
     ConsoApiClient,
     EnedisAuthError,
+    EnedisBlocked,
     EnedisError,
     EnedisNoData,
     option_name,
@@ -88,6 +90,9 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self.raw: dict[str, Any] = {}
         self.force_grdf = False
+        # Premier chargement allégé (13 mois) pour que la configuration se termine vite ;
+        # l'historique complet est récupéré ensuite en arrière-plan.
+        self.light = False
         self.sensors_have_hc: bool | None = None  # renseigné par la plateforme sensor
 
         self.has_enedis = bool(entry.data.get(CONF_ENEDIS_TOKEN) and entry.data.get(CONF_ENEDIS_PRM))
@@ -179,10 +184,16 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         today = dt_util.now().date()
         changed = False
 
-        if self._enedis:
+        blocked_until = self.raw.get("enedis_blocked_until")
+        if blocked_until and dt_util.now() < datetime.fromisoformat(blocked_until):
+            _LOGGER.debug("Conso API en pause jusqu'à %s", blocked_until)
+        elif self._enedis:
+            self.raw.pop("enedis_blocked_until", None)
             try:
                 changed |= await self._update_enedis_daily(today)
                 self.errors["enedis"] = None
+            except EnedisBlocked as err:
+                self.errors["enedis"] = self._pause_enedis(err)
             except EnedisAuthError as err:
                 raise ConfigEntryAuthFailed(
                     "Jeton Conso API refusé : renouvelez le consentement sur conso.boris.sh"
@@ -191,17 +202,22 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.errors["enedis"] = str(err)
                 _LOGGER.warning("Enedis : %s", err)
 
-            try:
-                if self.manual_hc:
-                    changed |= await self._update_chunked("curve", today, self._fetch_curve_chunk)
-                else:
-                    changed |= await self._update_chunked("index", today, self._fetch_index_chunk)
-                self.errors["hc_hp"] = None
-            except EnedisError as err:
-                self.errors["hc_hp"] = str(err)
-                _LOGGER.warning("Découpage HC/HP : %s", err)
+            if not self.raw.get("enedis_blocked_until"):
+                try:
+                    if self.manual_hc:
+                        changed |= await self._update_chunked("curve", today, self._fetch_curve_chunk)
+                    else:
+                        changed |= await self._update_chunked("index", today, self._fetch_index_chunk)
+                    self.errors["hc_hp"] = None
+                except EnedisBlocked as err:
+                    self.errors["hc_hp"] = self._pause_enedis(err)
+                    changed = True
+                except EnedisError as err:
+                    self.errors["hc_hp"] = str(err)
+                    _LOGGER.warning("Découpage HC/HP : %s", err)
 
-        if self.has_grdf:
+        # Au premier chargement, le gaz (connexion GRDF lente) passe en arrière-plan
+        if self.has_grdf and (not self.light or not self.has_enedis):
             try:
                 changed |= await self._update_grdf(today)
                 self.errors["grdf"] = None
@@ -244,32 +260,60 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ----------------------------------------------------------------- Enedis
 
+    def _pause_enedis(self, err: Exception) -> str:
+        """Conso API nous freine : on arrête les appels pendant 2 h (reprise automatique)."""
+        until = dt_util.now() + timedelta(hours=2)
+        self.raw["enedis_blocked_until"] = until.isoformat()
+        _LOGGER.warning(
+            "Conso API a refusé la requête (%s). Nouvel essai après %s ; "
+            "l'historique reprendra là où il s'est arrêté.",
+            err,
+            until.strftime("%H:%M"),
+        )
+        return f"{err} – nouvel essai à {until.strftime('%H:%M')}"
+
     async def _update_enedis_daily(self, today: date) -> bool:
         assert self._enedis
         data: dict[str, float] = self.raw[SERIES_ELEC]
         yesterday = today - timedelta(days=1)
-        if data and max(data) >= yesterday.isoformat():
-            return False
-
-        if data:
-            start = date.fromisoformat(max(data)) - timedelta(days=7)  # corrections tardives
-        else:
-            start = today - timedelta(days=ENEDIS_DAILY_HISTORY_DAYS)
-
         fetched: dict[str, float] = {}
-        chunk_start = start
-        while chunk_start < today:
-            chunk_end = min(chunk_start + timedelta(days=ENEDIS_DAILY_CHUNK_DAYS), today)
-            try:
-                fetched.update(await self._enedis.daily(chunk_start, chunk_end))
-            except EnedisNoData as err:
-                _LOGGER.debug("Pas de données quotidiennes %s→%s : %s", chunk_start, chunk_end, err)
-            chunk_start = chunk_end
+
+        if not data or max(data) < yesterday.isoformat():
+            if data:
+                start = date.fromisoformat(max(data)) - timedelta(days=7)  # corrections tardives
+            else:
+                start = today - timedelta(days=LIGHT_HISTORY_DAYS if self.light else ENEDIS_DAILY_HISTORY_DAYS)
+            fetched.update(await self._daily_range(start, today))
+
+        # Historique complet (hors premier chargement)
+        if not self.light and not self.raw.get("elec_history_done"):
+            known = set(data) | set(fetched)
+            oldest = date.fromisoformat(min(known)) if known else today
+            target = today - timedelta(days=ENEDIS_DAILY_HISTORY_DAYS)
+            if oldest > target:
+                fetched.update(await self._daily_range(target, oldest))
+            self.raw["elec_history_done"] = True
+            if not fetched:
+                return True
+
         if not fetched:
             return False
         data.update(fetched)
         _LOGGER.debug("Enedis : %d jours reçus (dernier %s)", len(fetched), max(fetched))
         return True
+
+    async def _daily_range(self, start: date, end: date) -> dict[str, float]:
+        assert self._enedis
+        fetched: dict[str, float] = {}
+        chunk_start = start
+        while chunk_start < end:
+            chunk_end = min(chunk_start + timedelta(days=ENEDIS_DAILY_CHUNK_DAYS), end)
+            try:
+                fetched.update(await self._enedis.daily(chunk_start, chunk_end))
+            except EnedisNoData as err:
+                _LOGGER.debug("Pas de données quotidiennes %s→%s : %s", chunk_start, chunk_end, err)
+            chunk_start = chunk_end
+        return fetched
 
     async def _fetch_curve_chunk(self, start: date, end: date) -> int:
         """Mode manuel : courbe de charge classée selon les plages saisies."""
@@ -352,7 +396,7 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.raw.pop(f"{prefix}_unavailable_at", None)
 
         # 2. Rattrapage progressif de l'historique
-        if self.raw.get(f"{prefix}_backfill_done"):
+        if self.light or self.raw.get(f"{prefix}_backfill_done"):
             return changed
         stored = self._stored_days(prefix)
         limit = today - timedelta(days=30 * min(self.curve_months, 24))
@@ -394,7 +438,8 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         data: dict[str, float] = self.raw[SERIES_GAS]
         now = dt_util.now()
         last_try = self.raw.get("grdf_last_try")
-        if not self.force_grdf:
+        history_needed = not self.light and not self.raw.get("gaz_history_done")
+        if not self.force_grdf and not history_needed:
             if data and max(data) >= (today - timedelta(days=1)).isoformat():
                 return False
             if last_try and now - datetime.fromisoformat(last_try) < timedelta(
@@ -404,10 +449,12 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.force_grdf = False
         self.raw["grdf_last_try"] = now.isoformat()
 
-        if data:
+        if history_needed:
+            start = today - timedelta(days=GRDF_HISTORY_DAYS)
+        elif data:
             start = date.fromisoformat(max(data)) - timedelta(days=14)
         else:
-            start = today - timedelta(days=GRDF_HISTORY_DAYS)
+            start = today - timedelta(days=LIGHT_HISTORY_DAYS if self.light else GRDF_HISTORY_DAYS)
         energy, volume = await self.hass.async_add_executor_job(
             fetch_daily,
             self.entry.data[CONF_GRDF_USERNAME],
@@ -418,5 +465,7 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         data.update(energy)
         self.raw["gaz_m3"].update(volume)
+        if not self.light:
+            self.raw["gaz_history_done"] = True
         _LOGGER.debug("GRDF : %d jours reçus", len(energy))
         return True

@@ -32,6 +32,7 @@ ENEDIS_CURVE_CHUNK_DAYS = 7  # max 7 jours par appel pour la courbe de charge
 ENEDIS_CURVE_CHUNKS_PER_UPDATE = 20  # rattrapage progressif de l'historique
 
 GRDF_HISTORY_DAYS = 3 * 365
+LIGHT_HISTORY_DAYS = 400  # premier chargement : de quoi comparer à l'an dernier
 
 # Rafraîchissement
 UPDATE_INTERVAL_HOURS = 3

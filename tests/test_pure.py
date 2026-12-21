@@ -183,3 +183,15 @@ def test_index_base_and_tempo():
     kinds = {i: E.classify(i, "", 6) for i in tempo_ids}
     assert [kinds[i] for i in tempo_ids] == ["hc", "hp"] * 3
     assert E.option_name({i: {"kind": k, "label": i} for i, k in kinds.items()}) == "Tempo"
+
+
+CLOUDFLARE_PAGE = """<!DOCTYPE html>
+<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->
+<head><title>Attention Required! | Cloudflare</title></head><body>cloudflare ray id</body></html>"""
+
+
+def test_error_messages():
+    msg, html = E.describe_error(403, CLOUDFLARE_PAGE)
+    assert html and msg == "HTTP 403 : Attention Required! | Cloudflare – protection Cloudflare de Conso API"
+    assert "<" not in msg
+    assert E.describe_error(401, '{"message": "Invalid token"}') == ("HTTP 401 : Invalid token", False)

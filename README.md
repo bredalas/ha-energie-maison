@@ -101,7 +101,8 @@ Les statistiques `energie_maison:electricite_hp`, `energie_maison:electricite_hc
 ## Bon à savoir
 
 - Enedis publie la veille vers 8 h, parfois un peu plus tard. GRDF a souvent 2 à 3 jours de retard. L'intégration vérifie toutes les 3 heures, et se connecte à GRDF au plus une fois toutes les 8 heures.
-- Au premier démarrage, environ 3 ans d'historique quotidien sont récupérés (électricité et gaz).
+- La configuration se termine vite : seuls 13 mois sont chargés au départ. Les 3 ans d'historique, le découpage HC/HP et le gaz arrivent ensuite en arrière-plan.
+- Les appels à Conso API sont espacés (1 par seconde). Si Conso API refuse les requêtes (page d'erreur « Cloudflare »), l'intégration fait une pause de 2 heures, puis reprend là où elle s'était arrêtée. Le message d'erreur de la carte indique l'heure du prochain essai.
 - Si le jeton Conso API expire, Home Assistant demande d'en saisir un nouveau.
 - La connexion à GRDF dépend de leur site : si GRDF le modifie, pygazpar peut cesser de fonctionner jusqu'à sa mise à jour.
 - Pour voir les réponses brutes :

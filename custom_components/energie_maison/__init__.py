@@ -80,9 +80,18 @@ def ws_get_data(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
 async def async_setup_entry(hass: HomeAssistant, entry: EnergieMaisonConfigEntry) -> bool:
     coordinator = EnergieMaisonCoordinator(hass, entry)
     await coordinator.async_load()
-    await coordinator.async_config_entry_first_refresh()
+    # Premier chargement allégé : la fenêtre de configuration ne reste pas bloquée
+    coordinator.light = True
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    finally:
+        coordinator.light = False
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Historique complet (3 ans, HC/HP, gaz) en arrière-plan
+    entry.async_create_background_task(
+        hass, coordinator.async_refresh(), f"{DOMAIN}_historique"
+    )
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     return True
 
