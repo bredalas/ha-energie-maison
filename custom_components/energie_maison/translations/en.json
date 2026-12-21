@@ -3,17 +3,17 @@
     "step": {
       "user": {
         "title": "Énergie Maison",
-        "description": "Renseignez l'électricité, le gaz, ou les deux.\n\n**Électricité** : donnez votre accord sur [conso.boris.sh](https://conso.boris.sh) pour obtenir un jeton. Les heures creuses / heures pleines sont détectées automatiquement à partir des index Enedis de votre option tarifaire.\n\n**Gaz** : identifiants de votre espace client GRDF et numéro PCE (14 chiffres, sur votre facture).",
+        "description": "Renseignez l'électricité, le gaz, ou les deux.\n\n**Électricité** : donnez votre accord sur [conso.boris.sh](https://conso.boris.sh) pour obtenir un jeton. La répartition heures creuses / heures pleines est calculée automatiquement à partir des index Enedis. Indiquez vos plages d'heures creuses pour afficher leurs horaires.\n\n**Gaz** : identifiants de votre espace client GRDF et numéro PCE (14 chiffres, sur votre facture).",
         "data": {
           "enedis_token": "Jeton Conso API",
           "enedis_prm": "PRM du compteur Linky (14 chiffres)",
-          "heures_creuses": "Heures creuses (laisser vide = détection automatique)",
+          "heures_creuses": "Plages d'heures creuses (pour l'affichage)",
           "grdf_username": "E-mail du compte GRDF",
           "grdf_password": "Mot de passe GRDF",
           "grdf_pce": "Numéro PCE"
         },
         "data_description": {
-          "heures_creuses": "À remplir seulement si la détection automatique ne fonctionne pas, par ex. 22:00-06:00 ou 01:30-07:30; 12:30-14:30. Il faut alors que la courbe de charge soit activée chez Enedis."
+          "heures_creuses": "Telles qu'indiquées sur votre facture ou votre espace Enedis, par ex. 22:00-06:00 ou 01:30-07:30; 12:30-14:30. Elles servent à afficher la période en cours et ses horaires ; le calcul HP/HC reste automatique. Laisser vide si vous êtes en Base."
         }
       },
       "reauth_confirm": {
@@ -46,17 +46,19 @@
         "title": "Options Énergie Maison",
         "description": "Prix TTC au kWh, hors abonnement. Laissez vide pour ne pas calculer de coût. En option Base, le prix HP sert de prix Base.",
         "data": {
-          "heures_creuses": "Heures creuses (laisser vide = détection automatique)",
+          "heures_creuses": "Plages d'heures creuses (pour l'affichage)",
           "prix_hp": "Prix heures pleines (ou Base)",
           "prix_hc": "Prix heures creuses",
           "prix_gaz": "Prix du gaz",
           "seuil_tendance": "Seuil « stable » (± %)",
-          "historique_courbe_mois": "Historique HC/HP à récupérer"
+          "historique_courbe_mois": "Historique HC/HP à récupérer",
+          "hc_hp_par_courbe": "Calculer HP/HC avec la courbe de charge"
         },
         "data_description": {
           "seuil_tendance": "En dessous de cette variation, la tendance est « stable ».",
           "historique_courbe_mois": "Le découpage HC/HP est récupéré petit à petit, par semaines (24 mois maximum chez Enedis).",
-          "heures_creuses": "À remplir seulement si la détection automatique ne fonctionne pas, par ex. 22:00-06:00 ou 01:30-07:30; 12:30-14:30. Il faut alors que la courbe de charge soit activée chez Enedis."
+          "heures_creuses": "Telles qu'indiquées sur votre facture ou votre espace Enedis, par ex. 22:00-06:00 ou 01:30-07:30; 12:30-14:30. Elles servent à afficher la période en cours et ses horaires ; le calcul HP/HC reste automatique. Laisser vide si vous êtes en Base.",
+          "hc_hp_par_courbe": "Seulement si la détection automatique ne marche pas pour votre compteur : utilise vos plages et la courbe de charge (à activer chez Enedis)."
         }
       }
     },

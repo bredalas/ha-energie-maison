@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_point_in_time
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
@@ -21,6 +23,7 @@ from .const import (
     CONF_GRDF_PASSWORD,
     CONF_GRDF_PCE,
     CONF_GRDF_USERNAME,
+    CONF_HC_BY_CURVE,
     CONF_HC_RANGES,
     CONF_PRICE_GAS,
     CONF_PRICE_HC,
@@ -48,8 +51,12 @@ from .enedis import (
     EnedisBlocked,
     EnedisError,
     EnedisNoData,
+    is_off_peak,
+    merge_ranges,
+    next_change,
     option_name,
     parse_hc_ranges,
+    range_minutes,
     split_from_index,
 )
 from .grdf import GrdfAuthError, GrdfError, fetch_daily
@@ -99,8 +106,11 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.has_grdf = bool(entry.data.get(CONF_GRDF_USERNAME) and entry.data.get(CONF_GRDF_PCE))
         self.hc_text: str = _opt(entry, CONF_HC_RANGES, DEFAULT_HC_RANGES) or ""
         self.hc_ranges = parse_hc_ranges(self.hc_text)
-        # Plages saisies -> mode manuel (courbe de charge) ; sinon détection automatique (index)
-        self.manual_hc = bool(self.hc_ranges)
+        # Les plages saisies servent à l'affichage (période en cours, carte horaire).
+        # Le calcul HP/HC reste automatique (index Enedis), sauf si l'option
+        # « calcul par la courbe de charge » est cochée.
+        self.display_ranges = merge_ranges(self.hc_ranges)
+        self.manual_hc = bool(self.hc_ranges) and bool(_opt(entry, CONF_HC_BY_CURVE, False))
         self.prices = Prices(
             hp=_price(entry, CONF_PRICE_HP),
             hc=_price(entry, CONF_PRICE_HC),
@@ -245,7 +255,12 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if changed or not self.data:
             await async_import_statistics(self.hass, self.series)
         summary["erreurs"] = dict(self.errors)
-        summary["heures_creuses"] = self.hc_text if self.manual_hc else None
+        summary["heures_creuses"] = self.hc_text if self.hc_ranges else None
+        summary["plages_hc"] = [
+            {"debut": f"{r.start // 60:02d}:{r.start % 60:02d}", "fin": f"{r.end // 60:02d}:{r.end % 60:02d}",
+             "minutes": range_minutes(r)}
+            for r in self.display_ranges
+        ]
         summary["option_tarifaire"] = self.option
         summary["mode_hc_hp"] = "manuel" if self.manual_hc else "automatique"
         summary["calendrier"] = None if self.manual_hc else self.raw.get("index_calendrier")
@@ -257,6 +272,49 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Option HC/HP détectée après la création des capteurs : on recharge
             self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
         return summary
+
+    # ------------------------------------------------- période tarifaire en cours
+
+    def period_now(self, now: datetime | None = None) -> dict[str, Any] | None:
+        """Période en cours d'après les plages saisies, et prochaine bascule."""
+        if not self.hc_ranges:
+            return None
+        now = dt_util.as_local(now or dt_util.now())
+        off_peak = is_off_peak(now, self.hc_ranges)
+        change = next_change(now, self.hc_ranges)
+        return {
+            "heures_creuses": off_peak,
+            "periode": "Heures creuses" if off_peak else "Heures pleines",
+            "jusqu_a": change,
+            "prochaine": "Heures pleines" if off_peak else "Heures creuses",
+        }
+
+    @callback
+    def async_start_hc_clock(self) -> None:
+        """Met à jour les entités HC/HP pile à chaque bascule."""
+        if not self.hc_ranges:
+            return
+        unsub: list[Callable[[], None]] = []
+
+        @callback
+        def _schedule() -> None:
+            info = self.period_now()
+            change = info and info["jusqu_a"]
+            if change:
+                unsub[:] = [async_track_point_in_time(self.hass, _fire, change + timedelta(seconds=1))]
+
+        @callback
+        def _fire(_now: datetime) -> None:
+            self.async_update_listeners()
+            _schedule()
+
+        @callback
+        def _cancel() -> None:
+            for cancel in unsub:
+                cancel()
+
+        _schedule()
+        self.entry.async_on_unload(_cancel)
 
     # ----------------------------------------------------------------- Enedis
 

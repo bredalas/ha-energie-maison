@@ -367,3 +367,194 @@ if (!customElements.get("energie-maison-card")) {
     description: "Électricité et gaz : heures creuses/pleines, graphiques et tendances en %.",
   });
 }
+
+/*
+ * Carte « Heures creuses / heures pleines »
+ *   type: custom:energie-maison-hc-card
+ *   title: Heures creuses     (facultatif)
+ *   entity: sensor.energie_maison_periode_tarifaire   (facultatif)
+ */
+const toMin = (hhmm) => {
+  const [h, m] = String(hhmm).split(":").map(Number);
+  return (h * 60 + m) % 1440;
+};
+const hhmm = (min) => `${String(Math.floor(min / 60) % 24).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+const dur = (min) => {
+  const h = Math.floor(min / 60), m = min % 60;
+  return m ? `${h} h ${String(m).padStart(2, "0")}` : `${h} h`;
+};
+
+// Plages HC fusionnées -> segments [début, fin[ sur 0..1440 (une plage qui passe minuit est coupée en deux)
+function segmentsOf(plages) {
+  const segs = [];
+  for (const p of plages) {
+    const s = toMin(p.debut), len = p.minutes ?? ((toMin(p.fin) - s + 1440) % 1440 || 1440);
+    const e = s + len;
+    if (e <= 1440) segs.push([s, e]);
+    else { segs.push([s, 1440]); segs.push([0, e - 1440]); }
+  }
+  return segs.sort((a, b) => a[0] - b[0]);
+}
+
+// Créneaux HP = complément des HC, présentés comme des plages (une plage peut passer minuit)
+function complement(plages) {
+  if (!plages.length) return [{ debut: "00:00", fin: "00:00", minutes: 1440 }];
+  const sorted = [...plages].sort((a, b) => toMin(a.debut) - toMin(b.debut));
+  const out = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const start = toMin(sorted[i].fin);
+    const end = toMin(sorted[(i + 1) % sorted.length].debut);
+    const len = (end - start + 1440) % 1440;
+    if (len > 0) out.push({ debut: hhmm(start), fin: hhmm(end), minutes: len });
+  }
+  return out.sort((a, b) => toMin(a.debut) - toMin(b.debut));
+}
+
+class EnergieMaisonHcCard extends HTMLElement {
+  setConfig(config) {
+    this._config = { entity: "sensor.energie_maison_periode_tarifaire", title: "Heures creuses", ...config };
+    if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    this._render();
+  }
+  static getStubConfig() {
+    return { title: "Heures creuses" };
+  }
+  getCardSize() {
+    return 4;
+  }
+  getGridOptions() {
+    return { columns: 12, min_columns: 6, rows: "auto" };
+  }
+  set hass(hass) {
+    const st = hass.states[this._config.entity];
+    const key = `${st?.state}|${st?.last_updated}|${hass.themes?.darkMode}`;
+    this._hass = hass;
+    if (key !== this._key) {
+      this._key = key;
+      this._render();
+    }
+  }
+  connectedCallback() {
+    this._timer = setInterval(() => this._render(), 30000); // compte à rebours + curseur
+    if (!this._ro) this._ro = new ResizeObserver(() => {
+      const w = this.shadowRoot?.querySelector(".bar")?.clientWidth;
+      if (w && Math.abs(w - (this._w || 0)) > 4) { this._w = w; this._render(); }
+    });
+    this._ro.observe(this);
+  }
+  disconnectedCallback() {
+    clearInterval(this._timer);
+    this._ro?.disconnect();
+  }
+
+  _render() {
+    if (!this.shadowRoot || !this._config) return;
+    const dark = !!this._hass?.themes?.darkMode;
+    const C = dark ? PALETTE.dark : PALETTE.light;
+    const cHc = C.electricite_hc, cHp = C.electricite_hp;
+    const st = this._hass?.states[this._config.entity];
+    let body;
+    if (!this._hass) body = "";
+    else if (!st || !st.attributes.plages) {
+      body = `<div class="msg">Indiquez vos plages d'heures creuses dans les options de l'intégration Énergie Maison pour afficher leurs horaires.</div>`;
+    } else {
+      const a = st.attributes;
+      const plages = a.plages || [];
+      const hpSlots = complement(plages);
+      const isHc = st.state === "Heures creuses";
+      const now = new Date();
+      const nowMin = now.getHours() * 60 + now.getMinutes();
+      let left = "";
+      if (a.prochain_changement) {
+        const diff = Math.max(0, Math.round((new Date(a.prochain_changement) - now) / 60000));
+        left = `jusqu'à ${a.jusqu_a} · encore ${dur(diff)}`;
+      }
+      const W = this._w || 480, H = 30, top = 4, barH = 22;
+      const x = (m) => (m / 1440) * W;
+      const segs = segmentsOf(plages);
+      let rects = `<rect x="0" y="${top}" width="${W}" height="${barH}" rx="6" fill="${cHp}"/>`;
+      for (const [s, e] of segs) {
+        // 2 px de fond entre les couleurs, sauf aux extrémités de la frise
+        const gl = s > 0 ? 1 : 0, gr = e < 1440 ? 1 : 0;
+        const rx = s === 0 || e === 1440 ? 6 : 0;
+        rects += `<rect x="${x(s) + gl}" y="${top}" width="${Math.max(0, x(e) - x(s) - gl - gr)}" height="${barH}" rx="${rx}" fill="${cHc}"/>`;
+        if (s > 0) rects += `<rect x="${x(s) - 1}" y="${top}" width="2" height="${barH}" fill="var(--card-background-color, #fff)"/>`;
+        if (e < 1440) rects += `<rect x="${x(e) - 1}" y="${top}" width="2" height="${barH}" fill="var(--card-background-color, #fff)"/>`;
+      }
+      const cx = x(nowMin);
+      const marker = `<line x1="${cx}" x2="${cx}" y1="0" y2="${top + barH + 4}" stroke="var(--primary-text-color)" stroke-width="2"/>
+        <circle cx="${cx}" cy="1.5" r="3" fill="var(--primary-text-color)"/>`;
+      const ticks = [0, 6, 12, 18, 24].map((h) => {
+        const anchor = h === 0 ? "start" : h === 24 ? "end" : "middle";
+        return `<text x="${x(h * 60)}" y="${top + barH + 16}" class="axis" text-anchor="${anchor}">${h} h</text>`;
+      }).join("");
+      const totalHc = plages.reduce((s, p) => s + (p.minutes || 0), 0);
+      const list = (slots, color, label) => `
+        <div class="col">
+          <div class="col-h"><i class="sw" style="background:${color}"></i>${label}</div>
+          ${slots.map((p) => `<div class="slot ${this._inSlot(p, nowMin) ? "now" : ""}">
+              <span class="t">${p.debut} → ${p.fin}</span><span class="d">${dur(p.minutes)}</span></div>`).join("")}
+        </div>`;
+      body = `
+        <div class="hero">
+          <div class="dot" style="background:${isHc ? cHc : cHp}">
+            <ha-icon icon="${isHc ? "mdi:weather-night" : "mdi:white-balance-sunny"}"></ha-icon>
+          </div>
+          <div>
+            <div class="state">${esc(st.state)}</div>
+            <div class="sub">${esc(left)}${a.prochaine_periode ? ` · puis ${esc(a.prochaine_periode.toLowerCase())}` : ""}</div>
+          </div>
+        </div>
+        <div class="bar">
+          <svg viewBox="0 -2 ${W} ${H + 18}" width="100%" role="img"
+            aria-label="Journée de 0 h à 24 h : heures creuses ${plages.map((p) => `${p.debut}-${p.fin}`).join(", ")}">
+            ${rects}${marker}${ticks}
+          </svg>
+        </div>
+        <div class="cols">
+          ${list(plages, cHc, "Heures creuses")}
+          ${list(hpSlots, cHp, "Heures pleines")}
+        </div>
+        <div class="foot">${dur(totalHc)} d'heures creuses par jour</div>`;
+    }
+    this.shadowRoot.innerHTML = `<style>${HC_STYLE}</style>
+      <ha-card>${this._config.title ? `<div class="head">${esc(this._config.title)}</div>` : ""}
+      <div class="content">${body}</div></ha-card>`;
+  }
+
+  _inSlot(p, nowMin) {
+    const s = toMin(p.debut), len = p.minutes;
+    return ((nowMin - s + 1440) % 1440) < len;
+  }
+}
+
+const HC_STYLE = `
+  .head { padding: 16px 16px 0; font-size: 1.25em; font-weight: 500; color: var(--primary-text-color); }
+  .content { padding: 12px 16px 16px; color: var(--primary-text-color); }
+  .msg { color: var(--secondary-text-color); padding: 8px 0; }
+  .hero { display: flex; align-items: center; gap: 12px; }
+  .dot { width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; color: #fff; flex: none; }
+  .dot ha-icon { --mdc-icon-size: 22px; }
+  .state { font-size: 1.4em; font-weight: 600; line-height: 1.2; }
+  .sub { color: var(--secondary-text-color); font-size: 0.9em; }
+  .bar { margin: 14px 0 6px; }
+  svg { display: block; overflow: visible; }
+  .axis { fill: var(--secondary-text-color); font-size: 11px; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 8px; }
+  .col-h { font-size: 0.85em; color: var(--secondary-text-color); margin-bottom: 4px; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+  .slot { display: flex; justify-content: space-between; padding: 4px 6px; border-radius: 6px; font-variant-numeric: tabular-nums; }
+  .slot .d { color: var(--secondary-text-color); font-size: 0.9em; }
+  .slot.now { background: var(--secondary-background-color, rgba(127,127,127,.12)); font-weight: 500; }
+  .foot { margin-top: 10px; font-size: 0.8em; color: var(--secondary-text-color); }
+`;
+
+if (!customElements.get("energie-maison-hc-card")) {
+  customElements.define("energie-maison-hc-card", EnergieMaisonHcCard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({
+    type: "energie-maison-hc-card",
+    name: "Énergie Maison – Heures creuses",
+    description: "Horaires des heures creuses et pleines, période en cours et frise de la journée.",
+  });
+}

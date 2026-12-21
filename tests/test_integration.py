@@ -9,6 +9,7 @@ import pytest
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
@@ -191,7 +192,7 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
         result = await hass.config_entries.options.async_init(entry.entry_id)
         result = await hass.config_entries.options.async_configure(
             result["flow_id"],
-            {"heures_creuses": "22:00-06:00", "seuil_tendance": 5, "historique_courbe_mois": 12},
+            {"heures_creuses": "22:00-06:00", "hc_hp_par_courbe": True, "seuil_tendance": 5, "historique_courbe_mois": 12},
         )
         await hass.async_block_till_done(wait_background_tasks=True)
         for _ in range(4):
@@ -202,6 +203,34 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
         assert coordinator.manual_hc and coordinator.raw.get("curve_backfill_done") is True
         assert min(coordinator.raw["curve_hc"]) == "2026-06-01"
         assert hass.states.get("sensor.energie_maison_part_heures_creuses").attributes["mode"] == "manuel"
+
+        # Plages pour l'affichage seulement (calcul automatique conservé), deux créneaux
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {"heures_creuses": "12:30-14:30; 01:30-07:30", "hc_hp_par_courbe": False,
+             "seuil_tendance": 5, "historique_courbe_mois": 12},
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        coordinator = entry.runtime_data
+        assert not coordinator.manual_hc
+        assert hass.states.get("sensor.energie_maison_part_heures_creuses").attributes["mode"] == "automatique"
+        now = dt_util.now()
+        periode = hass.states.get("sensor.energie_maison_periode_tarifaire")
+        hc_now = hass.states.get("binary_sensor.energie_maison_heures_creuses_en_cours")
+        assert periode.attributes["plages_hc"] == ["01:30-07:30", "12:30-14:30"]
+        assert periode.attributes["heures_creuses_par_jour"] == 8
+        expected_hc = (90 <= now.hour * 60 + now.minute < 450) or (750 <= now.hour * 60 + now.minute < 870)
+        assert periode.state == ("Heures creuses" if expected_hc else "Heures pleines")
+        assert hc_now.state == ("on" if expected_hc else "off")
+        # Bascule automatique pile à l'heure du changement
+        change = dt_util.parse_datetime(periode.attributes["prochain_changement"])
+        freezer.move_to(change + timedelta(seconds=2))
+        async_fire_time_changed(hass, change + timedelta(seconds=2))
+        await hass.async_block_till_done()
+        assert hass.states.get("binary_sensor.energie_maison_heures_creuses_en_cours").state == (
+            "off" if expected_hc else "on"
+        )
 
         # Service
         n = len(CALLS)

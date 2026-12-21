@@ -12,6 +12,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResu
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -28,6 +29,7 @@ from .const import (
     CONF_GRDF_PASSWORD,
     CONF_GRDF_PCE,
     CONF_GRDF_USERNAME,
+    CONF_HC_BY_CURVE,
     CONF_HC_RANGES,
     CONF_PRICE_GAS,
     CONF_PRICE_HC,
@@ -188,6 +190,9 @@ class EnergieMaisonOptionsFlow(OptionsFlow):
         schema = vol.Schema(
             {
                 vol.Optional(CONF_HC_RANGES, description=opt(CONF_HC_RANGES, DEFAULT_HC_RANGES)): TEXT,
+                vol.Optional(
+                    CONF_HC_BY_CURVE, default=bool(cur.get(CONF_HC_BY_CURVE, False))
+                ): BooleanSelector(),
                 vol.Optional(CONF_PRICE_HP, description=opt(CONF_PRICE_HP)): PRICE,
                 vol.Optional(CONF_PRICE_HC, description=opt(CONF_PRICE_HC)): PRICE,
                 vol.Optional(CONF_PRICE_GAS, description=opt(CONF_PRICE_GAS)): PRICE,

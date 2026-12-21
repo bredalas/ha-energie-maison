@@ -77,6 +77,8 @@ async def async_setup_entry(
     if c.has_hc:
         entities.append(OffPeakShareSensor(c))
     c.sensors_have_hc = c.has_hc
+    if c.hc_ranges:
+        entities.append(TariffPeriodSensor(c))
     entities.append(StatusSensor(c))
     async_add_entities(entities)
 
@@ -218,6 +220,41 @@ class OffPeakShareSensor(_Base):
             "option_tarifaire": d.get("option_tarifaire"),
             "mode": d.get("mode_hc_hp"),
             "calendrier": d.get("calendrier"),
+        }
+
+
+class TariffPeriodSensor(_Base):
+    """« Heures creuses » / « Heures pleines » selon les plages saisies."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["Heures creuses", "Heures pleines"]
+
+    def __init__(self, coordinator: EnergieMaisonCoordinator) -> None:
+        super().__init__(coordinator, "periode_tarifaire")
+        self._attr_name = "Période tarifaire"
+
+    @property
+    def native_value(self) -> str | None:
+        info = self.coordinator.period_now()
+        return info["periode"] if info else None
+
+    @property
+    def icon(self) -> str:
+        info = self.coordinator.period_now()
+        return "mdi:weather-night" if info and info["heures_creuses"] else "mdi:white-balance-sunny"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        info = self.coordinator.period_now() or {}
+        change = info.get("jusqu_a")
+        plages = (self.coordinator.data or {}).get("plages_hc") or []
+        return {
+            "jusqu_a": change.strftime("%H:%M") if change else None,
+            "prochain_changement": change.isoformat() if change else None,
+            "prochaine_periode": info.get("prochaine"),
+            "plages_hc": [f"{p['debut']}-{p['fin']}" for p in plages],
+            "plages": plages,
+            "heures_creuses_par_jour": round(sum(p["minutes"] for p in plages) / 60, 2),
         }
 
 

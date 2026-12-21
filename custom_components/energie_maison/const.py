@@ -13,6 +13,7 @@ CONF_GRDF_PCE = "grdf_pce"
 
 # Options
 CONF_HC_RANGES = "heures_creuses"
+CONF_HC_BY_CURVE = "hc_hp_par_courbe"  # calcul HP/HC par la courbe de charge au lieu des index
 CONF_PRICE_HP = "prix_hp"
 CONF_PRICE_HC = "prix_hc"
 CONF_PRICE_GAS = "prix_gaz"

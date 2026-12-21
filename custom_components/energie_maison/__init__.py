@@ -20,7 +20,7 @@ from .const import CARD_URL, DOMAIN
 from .coordinator import EnergieMaisonCoordinator
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.SENSOR]
+PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 type EnergieMaisonConfigEntry = ConfigEntry[EnergieMaisonCoordinator]
@@ -88,6 +88,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnergieMaisonConfigEntry
         coordinator.light = False
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.async_start_hc_clock()
     # Historique complet (3 ans, HC/HP, gaz) en arrière-plan
     entry.async_create_background_task(
         hass, coordinator.async_refresh(), f"{DOMAIN}_historique"

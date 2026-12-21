@@ -46,8 +46,24 @@ L'heure de relevé des index n'est pas documentée. L'intégration teste les deu
 
 En option Base, il n'y a pas de découpage, et les capteurs HP/HC ne sont pas créés.
 
-### Mode manuel (secours)
-Si votre compteur ne fournit pas d'index par période, saisissez vos plages dans les options : `22:00-06:00` ou `01:30-07:30; 12:30-14:30`. L'intégration utilise alors la courbe de charge à 30 minutes, qu'il faut activer dans votre espace Enedis (« enregistrement de la consommation horaire »). Chaque demi-heure est classée selon votre saisie, puis le résultat est recalé sur le total officiel. Videz le champ pour revenir au mode automatique.
+### Horaires des heures creuses (affichage)
+Ni Enedis ni Conso API ne donnent les horaires de vos heures creuses. Indiquez-les une fois dans les options, tels qu'ils figurent sur votre facture ou dans votre espace Enedis. Vous pouvez mettre plusieurs créneaux :
+
+| Contrat | Saisie |
+|---|---|
+| Une plage la nuit | `22:00-06:00` |
+| Deux plages | `01:30-07:30; 12:30-14:30` |
+| Option Base | *(laisser vide)* |
+
+Les créneaux qui se chevauchent ou se suivent sont regroupés. Ces plages ajoutent :
+- `sensor.energie_maison_periode_tarifaire` : « Heures creuses » ou « Heures pleines », avec l'heure du prochain changement (`jusqu_a`) et la liste des plages ;
+- `binary_sensor.energie_maison_heures_creuses_en_cours` : pratique pour lancer le lave-linge ou le chauffe-eau en heures creuses ;
+- la carte « Heures creuses » (voir plus bas).
+
+Les plages servent uniquement à l'affichage : la répartition HP/HC reste calculée à partir des index Enedis.
+
+### Calcul par la courbe de charge (secours)
+Si la détection automatique ne fonctionne pas pour votre compteur, cochez « Calculer HP/HC avec la courbe de charge » dans les options. La répartition est alors calculée à partir de vos plages et de la courbe de charge à 30 minutes. Cette courbe doit être activée dans votre espace Enedis (« enregistrement de la consommation horaire »).
 
 ## Options
 
@@ -85,6 +101,16 @@ jours: 30   # facultatif, de 7 à 45
 ```
 
 Elle comporte des onglets Électricité / Gaz / Total / Coût, les tendances, l'histogramme des derniers jours (HP et HC empilés) et les mois de l'année en cours face à l'année précédente. Survolez ou touchez une barre pour voir le détail.
+
+### Carte « Heures creuses »
+![Carte heures creuses](docs/apercu-heures-creuses.png)
+
+```yaml
+type: custom:energie-maison-hc-card
+title: Heures creuses
+```
+
+Elle montre la période en cours avec le temps restant, une frise de la journée avec l'heure actuelle, et la liste des créneaux d'heures creuses et pleines. Le créneau en cours est mis en évidence.
 
 ### Tableau de bord complet
 `dashboards/energie.yaml` contient un tableau de bord prêt à coller : la carte, les tendances, des graphiques natifs et un résumé.

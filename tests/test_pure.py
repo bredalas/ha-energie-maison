@@ -195,3 +195,18 @@ def test_error_messages():
     assert html and msg == "HTTP 403 : Attention Required! | Cloudflare – protection Cloudflare de Conso API"
     assert "<" not in msg
     assert E.describe_error(401, '{"message": "Invalid token"}') == ("HTTP 401 : Invalid token", False)
+
+
+def test_merge_and_next_change():
+    from datetime import datetime as dt
+    r = E.parse_hc_ranges("12:30-14:30; 01:30-07:30")
+    assert [str(x) for x in E.merge_ranges(r)] == ["01:30-07:30", "12:30-14:30"]
+    # Plages qui se touchent / se chevauchent / passent minuit
+    assert [str(x) for x in E.merge_ranges(E.parse_hc_ranges("22:00-00:00; 00:00-06:00"))] == ["22:00-06:00"]
+    assert [str(x) for x in E.merge_ranges(E.parse_hc_ranges("23:00-02:00; 01:00-06:30"))] == ["23:00-06:30"]
+    assert E.range_minutes(E.merge_ranges(E.parse_hc_ranges("22:00-06:00"))[0]) == 480
+    now = dt(2026, 12, 21, 9, 0, tzinfo=E.PARIS)
+    assert E.next_change(now, r) == dt(2026, 12, 21, 12, 30, tzinfo=E.PARIS)
+    assert E.next_change(dt(2026, 12, 21, 15, 0, tzinfo=E.PARIS), r) == dt(2026, 12, 22, 1, 30, tzinfo=E.PARIS)
+    assert E.is_off_peak(dt(2026, 12, 21, 13, 0, tzinfo=E.PARIS), r)
+    assert E.next_change(now, []) is None

@@ -120,6 +120,48 @@ def is_off_peak(local_dt: datetime, ranges: list[HcRange]) -> bool:
     return any(r.contains(minute) for r in ranges)
 
 
+def merge_ranges(ranges: list[HcRange]) -> list[HcRange]:
+    """Fusionne les plages qui se chevauchent ou se touchent (ex. 22:00-00:00 + 00:00-06:00)."""
+    if not ranges:
+        return []
+    minutes = [any(r.contains(m) for r in ranges) for m in range(1440)]
+    if all(minutes):
+        return [HcRange(0, 0)]  # journée entière (range_minutes = 1440)
+    # Commencer à une minute HP pour ne pas couper une plage qui passe minuit
+    origin = minutes.index(False)
+    merged: list[HcRange] = []
+    start = None
+    for i in range(1, 1441):
+        m = (origin + i) % 1440
+        if minutes[m] and start is None:
+            start = m
+        elif not minutes[m] and start is not None:
+            merged.append(HcRange(start, m))
+            start = None
+    return sorted(merged, key=lambda r: r.start)
+
+
+def range_minutes(r: HcRange) -> int:
+    return (r.end - r.start) % 1440 or 1440
+
+
+def next_change(now: datetime, ranges: list[HcRange]) -> datetime | None:
+    """Prochaine bascule HC <-> HP après `now` (heure locale de `now`)."""
+    merged = merge_ranges(ranges)
+    if not merged or (len(merged) == 1 and range_minutes(merged[0]) >= 1440):
+        return None
+    tz = now.tzinfo
+    candidates = []
+    for day_offset in (0, 1, 2):
+        day = now.date() + timedelta(days=day_offset)
+        for r in merged:
+            for minute in (r.start, r.end):
+                t = datetime.combine(day, time(minute // 60 % 24, minute % 60), tz)
+                if t > now:
+                    candidates.append(t)
+    return min(candidates) if candidates else None
+
+
 # --------------------------------------------------------------------------
 # Parsing des réponses
 # --------------------------------------------------------------------------
