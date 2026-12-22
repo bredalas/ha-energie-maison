@@ -25,8 +25,6 @@ from .const import (
     CONF_GRDF_USERNAME,
     CONF_HC_BY_CURVE,
     CONF_HC_RANGES,
-    CONF_MED_CLIENT_ID,
-    CONF_MED_CLIENT_SECRET,
     CONF_PRICE_GAS,
     CONF_PRICE_HC,
     CONF_PRICE_HP,
@@ -62,7 +60,6 @@ from .enedis import (
     split_from_index,
 )
 from .grdf import GrdfAuthError, GrdfError, fetch_daily
-from .med import MedAuthError, MedClient, MedError, offpeak_from_contract
 from .statistics import async_import_statistics
 
 _LOGGER = logging.getLogger(__name__)
@@ -109,12 +106,6 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.has_grdf = bool(entry.data.get(CONF_GRDF_USERNAME) and entry.data.get(CONF_GRDF_PCE))
         self.manual_text: str = _opt(entry, CONF_HC_RANGES, DEFAULT_HC_RANGES) or ""
         self.manual_ranges = parse_hc_ranges(self.manual_text)
-        med_id, med_secret = _opt(entry, CONF_MED_CLIENT_ID), _opt(entry, CONF_MED_CLIENT_SECRET)
-        self._med = (
-            MedClient(async_get_clientsession(hass), med_id, med_secret)
-            if med_id and med_secret and self.has_enedis
-            else None
-        )
         self.sensors_have_ranges: bool | None = None
         # Les plages saisies servent à l'affichage (période en cours, carte horaire).
         # Le calcul HP/HC reste automatique (index Enedis), sauf si l'option
@@ -128,7 +119,7 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.threshold = float(_opt(entry, CONF_TREND_THRESHOLD, DEFAULT_TREND_THRESHOLD))
         self.curve_months = int(_opt(entry, CONF_CURVE_HISTORY_MONTHS, DEFAULT_CURVE_HISTORY_MONTHS))
         self.series: dict[str, dict[str, float]] = {}
-        self.errors: dict[str, str | None] = {"enedis": None, "hc_hp": None, "grdf": None, "plages": None}
+        self.errors: dict[str, str | None] = {"enedis": None, "hc_hp": None, "grdf": None}
 
         self._enedis = (
             ConsoApiClient(
@@ -140,34 +131,18 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else None
         )
 
-    # Plages d'heures creuses : celles du contrat Enedis (MyElectricalData) en
-    # priorité, sinon celles saisies dans les options.
-    @property
-    def med_text(self) -> str | None:
-        return self.raw.get("med_offpeak") if self._med else None
-
+    # Plages d'heures creuses saisies dans les options (affichage, période en cours)
     @property
     def hc_text(self) -> str:
-        return self.med_text or self.manual_text
+        return self.manual_text
 
     @property
     def hc_ranges(self) -> list:
-        if self.med_text:
-            try:
-                return parse_hc_ranges(self.med_text)
-            except ValueError:
-                pass
         return self.manual_ranges
 
     @property
     def display_ranges(self) -> list:
         return merge_ranges(self.hc_ranges)
-
-    @property
-    def ranges_source(self) -> str | None:
-        if self.med_text and self.hc_ranges and self.hc_ranges is not self.manual_ranges:
-            return "contrat Enedis (MyElectricalData)"
-        return "saisie manuelle" if self.manual_ranges else None
 
     @property
     def has_hc(self) -> bool:
@@ -206,6 +181,9 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.raw = await self._store.async_load() or {}
         for key in (SERIES_ELEC, "curve_hp", "curve_hc", SERIES_GAS, "gaz_m3", "index", "index_classes"):
             self.raw.setdefault(key, {})
+        # Restes de MyElectricalData (retiré) : on efface
+        for key in ("med_offpeak", "med_offpeak_brut", "med_checked_at"):
+            self.raw.pop(key, None)
         # Plages HC modifiées : le découpage doit être refait entièrement
         signature = ";".join(str(r) for r in self.hc_ranges)
         if self.raw.get("hc_signature") != signature:
@@ -231,9 +209,6 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data(self) -> dict[str, Any]:
         today = dt_util.now().date()
         changed = False
-
-        if self._med:
-            changed |= await self._update_med_ranges()
 
         blocked_until = self.raw.get("enedis_blocked_until")
         if blocked_until and dt_util.now() < datetime.fromisoformat(blocked_until):
@@ -297,7 +272,6 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await async_import_statistics(self.hass, self.series)
         summary["erreurs"] = dict(self.errors)
         summary["heures_creuses"] = self.hc_text if self.hc_ranges else None
-        summary["source_plages"] = self.ranges_source
         summary["plages_hc"] = [
             {"debut": f"{r.start // 60:02d}:{r.start % 60:02d}", "fin": f"{r.end // 60:02d}:{r.end % 60:02d}",
              "minutes": range_minutes(r)}
@@ -360,37 +334,6 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         _schedule()
         self.entry.async_on_unload(_cancel)
-
-    # ------------------------------------------------ plages (MyElectricalData)
-
-    async def _update_med_ranges(self) -> bool:
-        """Relit les plages du contrat une fois par jour (changements été/hiver)."""
-        assert self._med
-        last = self.raw.get("med_checked_at")
-        if last and dt_util.now() - datetime.fromisoformat(last) < timedelta(hours=20):
-            return False
-        prm = self.entry.data[CONF_ENEDIS_PRM]
-        try:
-            payload = await self._med.contract(prm)
-        except MedAuthError as err:
-            self.errors["plages"] = f"Identifiants MyElectricalData refusés ({err})"
-            _LOGGER.warning("MyElectricalData : identifiants refusés")
-            return False
-        except MedError as err:
-            self.errors["plages"] = str(err)
-            _LOGGER.warning("MyElectricalData : %s", err)
-            return False
-        self.raw["med_checked_at"] = dt_util.now().isoformat()
-        text, raw = offpeak_from_contract(payload, dt_util.now().date())
-        self.raw["med_offpeak_brut"] = raw if isinstance(raw, (str, list, dict)) else None
-        if text:
-            if text != self.raw.get("med_offpeak"):
-                _LOGGER.info("Plages d'heures creuses du contrat Enedis : %s", text)
-            self.raw["med_offpeak"] = text
-            self.errors["plages"] = None
-        else:
-            self.errors["plages"] = "Le contrat Enedis ne contient pas de plages d'heures creuses"
-        return True
 
     # ----------------------------------------------------------------- Enedis
 

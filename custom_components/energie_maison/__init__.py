@@ -16,7 +16,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
-from .const import CARD_URL, DOMAIN
+from .const import CARD_URL, DOMAIN, OBSOLETE_OPTIONS
 from .coordinator import EnergieMaisonCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -99,6 +99,11 @@ def ws_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnection
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: EnergieMaisonConfigEntry) -> bool:
+    # Efface l'identifiant et la clé MyElectricalData des anciennes versions
+    if any(key in entry.options for key in OBSOLETE_OPTIONS):
+        hass.config_entries.async_update_entry(
+            entry, options={k: v for k, v in entry.options.items() if k not in OBSOLETE_OPTIONS}
+        )
     coordinator = EnergieMaisonCoordinator(hass, entry)
     await coordinator.async_load()
     # Premier chargement allégé : la fenêtre de configuration ne reste pas bloquée

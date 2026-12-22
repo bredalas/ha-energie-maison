@@ -214,32 +214,20 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
         assert min(coordinator.raw["curve_hc"]) == "2026-06-01"
         assert hass.states.get("sensor.energie_maison_part_heures_creuses").attributes["mode"] == "manuel"
 
-        # Plages lues automatiquement dans le contrat (MyElectricalData)
-        aioclient_mock.post("https://www.v2.myelectricaldata.fr/api/accounts/token",
-                            json={"access_token": "abc", "expires_in": 3600})
-        aioclient_mock.get(
-            "https://www.v2.myelectricaldata.fr/api/enedis/contract/12345678901234",
-            json={"data": {"situation_contrat": [{"segment": "C5"}],
-                           "comptage": {"relais": {"plageHeuresCreuses": "HC (00H50-06H50;14H20-16H20)"}}}},
+        # Anciennes options MyElectricalData : effacées au redémarrage
+        hass.config_entries.async_update_entry(
+            entry, options={**entry.options, "med_client_id": "id", "med_client_secret": "secret"}
         )
-        result = await hass.config_entries.options.async_init(entry.entry_id)
-        result = await hass.config_entries.options.async_configure(
-            result["flow_id"],
-            {"heures_creuses": "", "med_client_id": "id", "med_client_secret": "secret",
-             "hc_hp_par_courbe": False, "seuil_tendance": 5, "historique_courbe_mois": 12},
-        )
-        assert result["type"] == "create_entry", result
         await hass.async_block_till_done(wait_background_tasks=True)
-        periode = hass.states.get("sensor.energie_maison_periode_tarifaire")
-        assert periode is not None and periode.attributes["plages_hc"] == ["00:50-06:50", "14:20-16:20"]
-        assert entry.runtime_data.data["source_plages"] == "contrat Enedis (MyElectricalData)"
+        entry = hass.config_entries.async_entries(DOMAIN)[0]
+        assert "med_client_id" not in entry.options and "med_client_secret" not in entry.options
+        assert entry.state.value == "loaded"
 
         # Plages pour l'affichage seulement (calcul automatique conservé), deux créneaux
         result = await hass.config_entries.options.async_init(entry.entry_id)
         result = await hass.config_entries.options.async_configure(
             result["flow_id"],
             {"heures_creuses": "12:30-14:30; 01:30-07:30", "hc_hp_par_courbe": False,
-             "med_client_id": "", "med_client_secret": "",
              "seuil_tendance": 5, "historique_courbe_mois": 12},
         )
         await hass.async_block_till_done(wait_background_tasks=True)

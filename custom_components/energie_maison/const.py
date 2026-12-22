@@ -13,8 +13,8 @@ CONF_GRDF_PCE = "grdf_pce"
 
 # Options
 CONF_HC_RANGES = "heures_creuses"
-CONF_MED_CLIENT_ID = "med_client_id"
-CONF_MED_CLIENT_SECRET = "med_client_secret"
+# Anciennes options (MyElectricalData, retiré en 1.5.0) : effacées au démarrage
+OBSOLETE_OPTIONS = ("med_client_id", "med_client_secret")
 CONF_HC_BY_CURVE = "hc_hp_par_courbe"  # calcul HP/HC par la courbe de charge au lieu des index
 CONF_PRICE_HP = "prix_hp"
 CONF_PRICE_HC = "prix_hc"

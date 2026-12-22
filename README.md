@@ -46,23 +46,23 @@ L'heure de relevé des index n'est pas documentée. L'intégration teste les deu
 
 En option Base, il n'y a pas de découpage, et les capteurs HP/HC ne sont pas créés.
 
-### Horaires des heures creuses : automatiques avec MyElectricalData
-Les plages d'heures creuses ne font pas partie des mesures transmises par Conso API. Elles figurent dans le **contrat Enedis** du compteur. La passerelle gratuite [MyElectricalData](https://www.v2.myelectricaldata.fr) peut les lire :
+### Horaires des heures creuses (affichage)
+Ni Enedis (via Conso API) ni GRDF ne donnent les horaires des heures creuses. Indiquez-les dans *Énergie Maison → Configurer*, tels qu'ils figurent sur votre facture ou dans votre espace Enedis. Plusieurs créneaux sont possibles :
 
-1. Créez un compte sur www.v2.myelectricaldata.fr et donnez votre accord Enedis pour votre compteur.
-2. Dans *Mon compte*, copiez l'**identifiant** (client_id) et la **clé** (client_secret).
-3. Collez-les dans *Énergie Maison → Configurer*.
+| Contrat | Saisie |
+|---|---|
+| Une plage la nuit | `22:00-06:00` |
+| Deux plages | `01:30-07:30; 12:30-14:30` |
+| Option Base | *(laisser vide)* |
 
-Les plages de votre compteur sont relues chaque jour. Les changements qu'Enedis déploie depuis décembre 2026 (plages différentes en été et en hiver, créneau l'après-midi) sont donc repris tout seuls. Plusieurs créneaux sont gérés.
-
-**Sans MyElectricalData**, vous pouvez saisir vos plages à la main dans le même écran, telles qu'elles figurent sur votre facture : `22:00-06:00`, ou `01:30-07:30; 12:30-14:30`. Laissez le champ vide en option Base.
+Les créneaux qui se chevauchent ou se suivent sont regroupés. Si Enedis change vos plages (été / hiver), mettez-les à jour dans le même écran.
 
 Ces plages ajoutent :
-- `sensor.energie_maison_periode_tarifaire` : « Heures creuses » ou « Heures pleines », avec l'heure du prochain changement (`jusqu_a`), la liste des plages et leur source ;
+- `sensor.energie_maison_periode_tarifaire` : « Heures creuses » ou « Heures pleines », avec l'heure du prochain changement (`jusqu_a`) et la liste des plages ;
 - `binary_sensor.energie_maison_heures_creuses_en_cours` : pratique pour lancer le lave-linge ou le chauffe-eau en heures creuses ;
 - la carte « Heures creuses » (voir plus bas).
 
-La répartition HP/HC de la consommation reste calculée à partir des index Enedis, indépendamment de ces plages.
+La répartition HP/HC de la consommation, elle, reste calculée automatiquement à partir des index Enedis.
 
 ### Calcul par la courbe de charge (secours)
 Si la détection automatique ne fonctionne pas pour votre compteur, cochez « Calculer HP/HC avec la courbe de charge » dans les options. La répartition est alors calculée à partir de vos plages et de la courbe de charge à 30 minutes. Cette courbe doit être activée dans votre espace Enedis (« enregistrement de la consommation horaire »).
