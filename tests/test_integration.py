@@ -150,6 +150,16 @@ async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integ
         assert msg["result"]["mode_hc_hp"] == "automatique"
         assert not any(msg["result"]["erreurs"].values()), msg["result"]["erreurs"]
 
+        # Abonnement de la carte : données envoyées tout de suite, puis à chaque mise à jour
+        await ws.send_json({"id": 2, "type": "energie_maison/subscribe"})
+        assert (await ws.receive_json())["success"]
+        first = await ws.receive_json()
+        assert first["type"] == "event" and first["event"]["series"]["electricite"]["dernier_jour"] == "2026-12-19"
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        update = await ws.receive_json()
+        assert update["type"] == "event" and update["event"]["mis_a_jour"] >= first["event"]["mis_a_jour"]
+
         # Statistiques long terme
         await async_wait_recording_done(hass)
         stats = await hass.async_add_executor_job(

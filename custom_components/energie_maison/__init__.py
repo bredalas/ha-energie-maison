@@ -35,6 +35,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     )
     add_extra_js_url(hass, f"{CARD_URL}?v={version}")
     websocket_api.async_register_command(hass, ws_get_data)
+    websocket_api.async_register_command(hass, ws_subscribe)
 
     async def _refresh(call: ServiceCall) -> None:
         for coordinator in _coordinators(hass):
@@ -75,6 +76,26 @@ def ws_get_data(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
         connection.send_error(msg["id"], "not_ready", "Énergie Maison n'a pas encore de données")
         return
     connection.send_result(msg["id"], coordinators[0].data)
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/subscribe"})
+@callback
+def ws_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Envoie les données à la carte à chaque mise à jour du coordinateur."""
+    coordinators = _coordinators(hass)
+    if not coordinators:
+        connection.send_error(msg["id"], "not_ready", "Énergie Maison n'est pas chargée")
+        return
+    coordinator = coordinators[0]
+
+    @callback
+    def _push() -> None:
+        if coordinator.data is not None:
+            connection.send_message(websocket_api.event_message(msg["id"], coordinator.data))
+
+    connection.subscriptions[msg["id"]] = coordinator.async_add_listener(_push)
+    connection.send_result(msg["id"])
+    _push()
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: EnergieMaisonConfigEntry) -> bool:

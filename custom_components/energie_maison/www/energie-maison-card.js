@@ -78,17 +78,43 @@ class EnergieMaisonCard extends HTMLElement {
   set hass(hass) {
     const first = !this._hass;
     this._hass = hass;
-    const stamp = hass.states["sensor.energie_maison_mise_a_jour"]?.state;
     const dark = !!hass.themes?.darkMode;
-    if (first || stamp !== this._stamp) {
-      this._stamp = stamp;
-      this._load();
+    if (first) {
+      this._subscribe();
     } else if (dark !== this._dark) {
       this._render();
     }
   }
 
+  // Données poussées par l'intégration à chaque mise à jour (abonnement websocket),
+  // avec un rechargement de secours toutes les 10 minutes et au retour sur l'onglet.
+  async _subscribe() {
+    if (this._unsub || this._subscribing || !this._hass) return;
+    this._subscribing = true;
+    try {
+      this._unsub = await this._hass.connection.subscribeMessage(
+        (data) => {
+          this._data = data;
+          this._error = null;
+          this._render();
+        },
+        { type: "energie_maison/subscribe" }
+      );
+    } catch (e) {
+      this._unsub = null;
+      await this._load();
+    } finally {
+      this._subscribing = false;
+    }
+  }
+
   connectedCallback() {
+    if (this._hass) this._subscribe();
+    this._poll = setInterval(() => this._load(), 10 * 60 * 1000);
+    this._onVisible = () => {
+      if (document.visibilityState === "visible") this._load();
+    };
+    document.addEventListener("visibilitychange", this._onVisible);
     if (!this._ro) {
       this._ro = new ResizeObserver(() => {
         const w = this.shadowRoot?.querySelector(".charts")?.clientWidth;
@@ -103,9 +129,16 @@ class EnergieMaisonCard extends HTMLElement {
 
   disconnectedCallback() {
     this._ro?.disconnect();
+    clearInterval(this._poll);
+    document.removeEventListener("visibilitychange", this._onVisible);
+    if (this._unsub) {
+      Promise.resolve(this._unsub).then((u) => typeof u === "function" && u()).catch(() => {});
+      this._unsub = null;
+    }
   }
 
   async _load() {
+    if (!this._hass) return;
     try {
       this._data = await this._hass.callWS({ type: "energie_maison/data" });
       this._error = null;
