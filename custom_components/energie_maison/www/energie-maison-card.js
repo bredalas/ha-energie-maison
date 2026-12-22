@@ -218,7 +218,7 @@ class EnergieMaisonCard extends HTMLElement {
     }
     return `<div class="hero">
         <div class="big">${fmt(s.mois_en_cours, tab.unit)}</div>
-        <div class="sub">en ${month}, jusqu'au ${last ? last.toLocaleDateString("fr-FR", { day: "numeric", month: "long" }) : "–"}${extra}</div>
+        <div class="sub">en ${month}, données jusqu'au ${last ? last.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }) : "–"} inclus${extra}</div>
       </div>
       <div class="chips">${chips}</div>`;
   }
@@ -321,7 +321,11 @@ class EnergieMaisonCard extends HTMLElement {
   _footer() {
     const errs = Object.entries(this._data.erreurs || {}).filter(([, v]) => v);
     const parts = [];
-    if (this._data.mis_a_jour) parts.push(`Mis à jour ${new Date(this._data.mis_a_jour).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })}`);
+    const s = this._data.series || {};
+    const day = (d) => (d ? new Date(d + "T12:00:00").toLocaleDateString("fr-FR", { day: "numeric", month: "short" }) : null);
+    const known = [["électricité", s.electricite?.dernier_jour], ["gaz", s.gaz?.dernier_jour]].filter(([, d]) => d);
+    if (known.length) parts.push(`Données jusqu'au : ${known.map(([n, d]) => `${n} ${day(d)}`).join(", ")}`);
+    if (this._data.mis_a_jour) parts.push(`vérifié le ${new Date(this._data.mis_a_jour).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })}`);
     if (this._data.option_tarifaire) parts.push(`Option : ${esc(this._data.option_tarifaire)}`);
     const errHtml = errs.map(([k, v]) => `<div class="err">⚠ ${esc(k)} : ${esc(v)}</div>`).join("");
     return `<div class="foot">${parts.join(" · ")}</div>${errHtml}`;
