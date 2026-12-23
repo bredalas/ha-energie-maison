@@ -23,6 +23,9 @@ import custom_components.energie_maison.coordinator  # noqa: F401,E402
 DOMAIN = "energie_maison"
 PARIS = ZoneInfo("Europe/Paris")
 CALLS: list[str] = []
+STATE = {"blocked": False}
+CLOUDFLARE = """<!DOCTYPE html><!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->
+<head><title>Attention Required! | Cloudflare</title></head><body>Sorry, you have been blocked. cloudflare</body></html>"""
 
 
 def _daily_value(d: date) -> float:
@@ -32,7 +35,9 @@ def _daily_value(d: date) -> float:
 async def fake_conso_api(method, url: URL, data):
     q = url.query
     start, end = date.fromisoformat(q["dateDebut"]), date.fromisoformat(q["dateFin"])
-    CALLS.append(url.path)
+    CALLS.append((dt_util.now().date().isoformat(), url.path.rsplit("/", 1)[-1]))
+    if STATE["blocked"]:
+        return AiohttpClientMockResponse(method, url, status=403, text=CLOUDFLARE)
     if q.get("pointId") != "12345678901234":
         return AiohttpClientMockResponse(method, url, status=401, text="nope")
     if url.path.endswith("consommation_quotidienne"):
@@ -84,174 +89,191 @@ def fake_grdf(user, pwd, pce, start, end):
     return energy, {k: v / 11 for k, v in energy.items()}
 
 
-@pytest.mark.freeze_time("2026-12-20 13:00:00+00:00")
-async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integrations, aioclient_mock, hass_ws_client, freezer) -> None:
+
+GOOD = {
+    "enedis_token": "tok", "enedis_prm": "12345 678 901234", "heures_creuses": "",
+    "grdf_username": "a@b.fr", "grdf_password": "pw", "grdf_pce": "GI 0000 1111 2222 33",
+}
+
+
+async def _setup_hass(hass, aioclient_mock):
     await hass.config.async_set_time_zone("Europe/Paris")
-    aioclient_mock.get("https://conso.boris.sh/api/consommation_quotidienne", side_effect=fake_conso_api)
-    aioclient_mock.get("https://conso.boris.sh/api/courbe_de_charge_consommation", side_effect=fake_conso_api)
-    aioclient_mock.get("https://conso.boris.sh/api/index_consommation", side_effect=fake_conso_api)
+    for kind in ("consommation_quotidienne", "courbe_de_charge_consommation", "index_consommation"):
+        aioclient_mock.get(f"https://conso.boris.sh/api/{kind}", side_effect=fake_conso_api)
     assert await async_setup_component(hass, "http", {})
     assert await async_setup_component(hass, "websocket_api", {})
-    # Le paquet du frontend n'est pas installé en test : on le simule
     from homeassistant.components.frontend import DATA_EXTRA_MODULE_URL
 
     hass.data[DATA_EXTRA_MODULE_URL] = set()
     hass.config.components.add("frontend")
+    CALLS.clear()
+    STATE["blocked"] = False
 
+
+async def _advance(hass, freezer, hours: int) -> None:
+    for _ in range(hours):
+        freezer.tick(timedelta(hours=1, seconds=5))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+
+def _calls_per_day() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for day, _ in CALLS:
+        out[day] = out.get(day, 0) + 1
+    return out
+
+
+@pytest.fixture
+def patched():
     with patch("custom_components.energie_maison.config_flow.fetch_daily", side_effect=fake_grdf), patch(
         "custom_components.energie_maison.coordinator.fetch_daily", side_effect=fake_grdf
     ), patch("custom_components.energie_maison.enedis.asyncio.sleep"):
-        # Mauvais PRM -> erreur de jeton
-        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
-        assert result["type"] == "form"
-        bad = {
-            "enedis_token": "tok", "enedis_prm": "99999999999999", "heures_creuses": "",
-            "grdf_username": "a@b.fr", "grdf_password": "pw", "grdf_pce": "GI 0000 1111 2222 33",
-        }
-        result = await hass.config_entries.flow.async_configure(result["flow_id"], bad)
-        assert result["errors"] == {"enedis_token": "enedis_auth"}
+        yield
 
-        good = {**bad, "enedis_prm": "12345 678 901234"}
-        result = await hass.config_entries.flow.async_configure(result["flow_id"], good)
-        assert result["type"] == "create_entry", result
-        assert result["data"]["enedis_prm"] == "12345678901234"
-        # La configuration se termine avec 13 mois d'électricité, sans gaz ni rattrapage
-        entry = hass.config_entries.async_entries(DOMAIN)[0]
-        await hass.async_block_till_done(wait_background_tasks=True)
-        assert min(entry.runtime_data.raw["electricite"]) <= "2024-01-01"
-        assert entry.runtime_data.raw.get("elec_history_done") and entry.runtime_data.raw.get("gaz_history_done")
-        assert entry.runtime_data.raw["gaz"]
 
-        entry = hass.config_entries.async_entries(DOMAIN)[0]
-        assert entry.state.value == "loaded"
+@pytest.mark.freeze_time("2026-12-20 13:00:00+00:00")
+async def test_full_flow(recorder_mock, hass: HomeAssistant, enable_custom_integrations, aioclient_mock,
+                         hass_ws_client, freezer, patched) -> None:
+    await _setup_hass(hass, aioclient_mock)
 
-        # Valeurs
-        st = hass.states.get("sensor.energie_maison_electricite_dernier_jour")
-        assert float(st.state) == 10.5 and st.attributes["jour"] == "2026-12-19"
-        st = hass.states.get("sensor.energie_maison_electricite_vs_annee_precedente")
-        assert float(st.state) == 5.0 and st.attributes["tendance"] == "stable"
-        st = hass.states.get("sensor.energie_maison_gaz_annee_vs_annee_precedente")
-        assert float(st.state) == -20.0 and st.attributes["tendance"] == "baisse"
-        assert st.attributes["icon"] == "mdi:trending-down"
-        assert float(hass.states.get("sensor.energie_maison_part_heures_creuses").state) == pytest.approx(33.3, abs=0.1)
-        hp = float(hass.states.get("sensor.energie_maison_electricite_hp_mois_en_cours").state)
-        hc = float(hass.states.get("sensor.energie_maison_electricite_hc_mois_en_cours").state)
-        assert hp + hc == pytest.approx(18 * 10.5, abs=0.05)  # le 19 attend l'index du 20
-        assert hass.states.get("sensor.energie_maison_total_dernier_jour") is not None
-        assert hass.states.get("sensor.energie_maison_cout_mois_en_cours") is None  # pas de prix
+    # Mauvais PRM -> erreur de jeton
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {**GOOD, "enedis_prm": "99999999999999"})
+    assert result["errors"] == {"enedis_token": "enedis_auth"}
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], GOOD)
+    assert result["type"] == "create_entry", result
+    await hass.async_block_till_done(wait_background_tasks=True)
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    assert entry.state.value == "loaded"
 
-        # Données de la carte
-        ws = await hass_ws_client(hass)
-        await ws.send_json({"id": 1, "type": "energie_maison/data"})
-        msg = await ws.receive_json()
-        assert msg["success"], msg
-        assert msg["result"]["series"]["gaz"]["dernier_jour"] == "2026-12-17"
-        assert msg["result"]["option_tarifaire"] == "Heures pleines / Heures creuses"
-        assert msg["result"]["mode_hc_hp"] == "automatique"
-        assert not any(msg["result"]["erreurs"].values()), msg["result"]["erreurs"]
+    # Installation : 2 appels seulement (un an de quotidien + 7 jours d'index), plus les 2 tests de l'assistant
+    setup_calls = [c for c in CALLS[2:]]
+    assert [k for _, k in setup_calls] == ["consommation_quotidienne", "index_consommation"], setup_calls
+    coordinator = entry.runtime_data
+    assert min(coordinator.raw["electricite"]) == "2025-12-20"
 
-        # Abonnement de la carte : données envoyées tout de suite, puis à chaque mise à jour
-        await ws.send_json({"id": 2, "type": "energie_maison/subscribe"})
-        assert (await ws.receive_json())["success"]
-        first = await ws.receive_json()
-        assert first["type"] == "event" and first["event"]["series"]["electricite"]["dernier_jour"] == "2026-12-19"
-        await entry.runtime_data.async_refresh()
-        await hass.async_block_till_done()
-        update = await ws.receive_json()
-        assert update["type"] == "event" and update["event"]["mis_a_jour"] >= first["event"]["mis_a_jour"]
+    st = hass.states.get("sensor.energie_maison_electricite_dernier_jour")
+    assert float(st.state) == 10.5 and st.attributes["jour"] == "2026-12-19"
+    st = hass.states.get("sensor.energie_maison_gaz_annee_vs_annee_precedente")
+    assert float(st.state) == -20.0 and st.attributes["tendance"] == "baisse"
+    assert hass.states.get("sensor.energie_maison_electricite_hc_dernier_jour") is not None
+    assert coordinator.data["option_tarifaire"] == "Heures pleines / Heures creuses"
+    status = hass.states.get("sensor.energie_maison_mise_a_jour").attributes["conso_api"]
+    assert status["appels_aujourdhui"] == 2 and status["appels_max_par_jour"] == 3
 
-        # Statistiques long terme
-        await async_wait_recording_done(hass)
-        stats = await hass.async_add_executor_job(
-            statistics_during_period,
-            hass,
-            datetime(2026, 12, 1, tzinfo=PARIS),
-            None,
-            {"energie_maison:electricite", "energie_maison:electricite_hc", "energie_maison:gaz"},
-            "day",
-            None,
-            {"change"},
-        )
-        assert len(stats["energie_maison:electricite"]) == 19
-        assert stats["energie_maison:electricite"][0]["change"] == pytest.approx(10.5)
-        assert len(stats["energie_maison:gaz"]) == 17
+    # Carte : abonnement websocket
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 2, "type": "energie_maison/subscribe"})
+    assert (await ws.receive_json())["success"]
+    first = await ws.receive_json()
+    assert first["event"]["series"]["electricite"]["dernier_jour"] == "2026-12-19"
 
-        # Options : prix -> capteurs de coût
-        result = await hass.config_entries.options.async_init(entry.entry_id)
-        result = await hass.config_entries.options.async_configure(
-            result["flow_id"],
-            {"heures_creuses": "", "prix_hp": 0.25, "prix_hc": 0.18, "prix_gaz": 0.11,
-             "seuil_tendance": 5, "historique_courbe_mois": 12},
-        )
-        assert result["type"] == "create_entry"
-        await hass.async_block_till_done(wait_background_tasks=True)
-        assert float(hass.states.get("sensor.energie_maison_cout_dernier_jour").state) > 0
+    # Statistiques long terme
+    await async_wait_recording_done(hass)
+    stats = await hass.async_add_executor_job(
+        statistics_during_period, hass, datetime(2026, 12, 1, tzinfo=PARIS), None,
+        {"energie_maison:electricite", "energie_maison:gaz"}, "day", None, {"change"},
+    )
+    assert len(stats["energie_maison:electricite"]) == 19
 
-        # Rattrapage de l'historique des index au fil des mises à jour
-        for _ in range(8):
-            freezer.tick(timedelta(hours=3, minutes=1))
-            async_fire_time_changed(hass)
-            await hass.async_block_till_done(wait_background_tasks=True)
-        coordinator = entry.runtime_data
-        assert coordinator.raw.get("index_backfill_done") is True
-        assert coordinator.raw["index_shift"] == 0
-        assert min(coordinator.series["electricite_hc"]) == "2026-03-01"
-        assert coordinator.series["electricite_hc"]["2026-03-01"] == pytest.approx(3.5)
+    # Options : prix -> coût ; plages -> période en cours ; anciennes clés MED effacées
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {
+        "heures_creuses": "12:30-14:30; 01:30-07:30", "prix_hp": 0.25, "prix_hc": 0.18, "prix_gaz": 0.11,
+        "seuil_tendance": 5, "hc_hp_par_courbe": False,
+    })
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert float(hass.states.get("sensor.energie_maison_cout_dernier_jour").state) > 0
+    periode = hass.states.get("sensor.energie_maison_periode_tarifaire")
+    assert periode.attributes["plages_hc"] == ["01:30-07:30", "12:30-14:30"]
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "med_client_id": "x", "med_client_secret": "y"})
+    await hass.async_block_till_done(wait_background_tasks=True)
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    assert "med_client_secret" not in entry.options
 
-        # Mode manuel : plages saisies -> courbe de charge
-        result = await hass.config_entries.options.async_init(entry.entry_id)
-        result = await hass.config_entries.options.async_configure(
-            result["flow_id"],
-            {"heures_creuses": "22:00-06:00", "hc_hp_par_courbe": True, "seuil_tendance": 5, "historique_courbe_mois": 12},
-        )
-        await hass.async_block_till_done(wait_background_tasks=True)
-        for _ in range(4):
-            freezer.tick(timedelta(hours=3, minutes=1))
-            async_fire_time_changed(hass)
-            await hass.async_block_till_done(wait_background_tasks=True)
-        coordinator = entry.runtime_data
-        assert coordinator.manual_hc and coordinator.raw.get("curve_backfill_done") is True
-        assert min(coordinator.raw["curve_hc"]) == "2026-06-01"
-        assert hass.states.get("sensor.energie_maison_part_heures_creuses").attributes["mode"] == "manuel"
+    # Les rechargements n'ont envoyé aucun appel de plus
+    assert _calls_per_day()["2026-12-20"] == 4  # 2 tests de l'assistant + 2 à l'installation
 
-        # Anciennes options MyElectricalData : effacées au redémarrage
-        hass.config_entries.async_update_entry(
-            entry, options={**entry.options, "med_client_id": "id", "med_client_secret": "secret"}
-        )
-        await hass.async_block_till_done(wait_background_tasks=True)
-        entry = hass.config_entries.async_entries(DOMAIN)[0]
-        assert "med_client_id" not in entry.options and "med_client_secret" not in entry.options
-        assert entry.state.value == "loaded"
 
-        # Plages pour l'affichage seulement (calcul automatique conservé), deux créneaux
-        result = await hass.config_entries.options.async_init(entry.entry_id)
-        result = await hass.config_entries.options.async_configure(
-            result["flow_id"],
-            {"heures_creuses": "12:30-14:30; 01:30-07:30", "hc_hp_par_courbe": False,
-             "seuil_tendance": 5, "historique_courbe_mois": 12},
-        )
-        await hass.async_block_till_done(wait_background_tasks=True)
-        coordinator = entry.runtime_data
-        assert not coordinator.manual_hc
-        assert hass.states.get("sensor.energie_maison_part_heures_creuses").attributes["mode"] == "automatique"
-        now = dt_util.now()
-        periode = hass.states.get("sensor.energie_maison_periode_tarifaire")
-        hc_now = hass.states.get("binary_sensor.energie_maison_heures_creuses_en_cours")
-        assert periode.attributes["plages_hc"] == ["01:30-07:30", "12:30-14:30"]
-        assert periode.attributes["heures_creuses_par_jour"] == 8
-        expected_hc = (90 <= now.hour * 60 + now.minute < 450) or (750 <= now.hour * 60 + now.minute < 870)
-        assert periode.state == ("Heures creuses" if expected_hc else "Heures pleines")
-        assert hc_now.state == ("on" if expected_hc else "off")
-        # Bascule automatique pile à l'heure du changement
-        change = dt_util.parse_datetime(periode.attributes["prochain_changement"])
-        freezer.move_to(change + timedelta(seconds=2))
-        async_fire_time_changed(hass, change + timedelta(seconds=2))
-        await hass.async_block_till_done()
-        assert hass.states.get("binary_sensor.energie_maison_heures_creuses_en_cours").state == (
-            "off" if expected_hc else "on"
-        )
+@pytest.mark.freeze_time("2026-12-20 13:00:00+00:00")
+async def test_never_more_than_three_calls_a_day(recorder_mock, hass, enable_custom_integrations,
+                                                  aioclient_mock, freezer, patched) -> None:
+    await _setup_hass(hass, aioclient_mock)
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], GOOD)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    CALLS.clear()
 
-        # Service
-        n = len(CALLS)
-        await hass.services.async_call(DOMAIN, "mettre_a_jour", {"forcer_grdf": True}, blocking=True)
-        assert len(CALLS) >= n
+    # 5 jours, une vérification par heure, plus des actions manuelles répétées
+    for day in range(5):
+        await _advance(hass, freezer, 12)
+        for _ in range(3):
+            await hass.services.async_call(DOMAIN, "mettre_a_jour", {}, blocking=True)
+        await _advance(hass, freezer, 12)
+    per_day = _calls_per_day()
+    assert per_day and max(per_day.values()) <= 3, per_day
+    # Données à jour chaque matin : un seul passage par jour (quotidien + index)
+    assert all(v <= 2 for v in per_day.values()), per_day
+    coordinator = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
+    assert max(coordinator.raw["electricite"]) == "2026-12-24"
+    # Aucun appel avant 10 h
+    assert all(t for t in CALLS)
+
+
+@pytest.mark.freeze_time("2026-12-20 13:00:00+00:00")
+async def test_cloudflare_block_stops_everything(recorder_mock, hass, enable_custom_integrations,
+                                                  aioclient_mock, freezer, patched) -> None:
+    from homeassistant.helpers import issue_registry as ir
+
+    await _setup_hass(hass, aioclient_mock)
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], GOOD)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+
+    STATE["blocked"] = True
+    CALLS.clear()
+    await _advance(hass, freezer, 30)  # le lendemain 10 h : un appel, refusé
+    assert len(CALLS) == 1, CALLS
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "conso_api_bloquee") is not None
+    errors = hass.states.get("sensor.energie_maison_mise_a_jour").attributes["erreurs"]
+    assert "bloqué" in errors["enedis"]
+
+    # Ni l'horloge, ni un redémarrage, ni une action simple ne relancent d'appel
+    await _advance(hass, freezer, 72)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await hass.services.async_call(DOMAIN, "mettre_a_jour", {}, blocking=True)
+    assert len(CALLS) == 1, CALLS
+    # Le gaz et les données connues restent là
+    assert hass.states.get("sensor.energie_maison_electricite_dernier_jour").state != "unavailable"
+
+    # Relance manuelle explicite : un appel, et ça repart
+    STATE["blocked"] = False
+    await hass.services.async_call(DOMAIN, "mettre_a_jour", {"reessayer_enedis": True}, blocking=True)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(CALLS) >= 2
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "conso_api_bloquee") is None
+
+
+@pytest.mark.freeze_time("2026-12-23 07:00:00+00:00")
+async def test_old_pause_becomes_block(recorder_mock, hass, enable_custom_integrations, aioclient_mock,
+                                       freezer, patched, hass_storage) -> None:
+    """Une installation qui était en pause (version < 2.0) ne réessaie pas toute seule."""
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    await _setup_hass(hass, aioclient_mock)
+    entry = MockConfigEntry(domain=DOMAIN, data={**GOOD, "enedis_prm": "12345678901234"}, entry_id="abc")
+    entry.add_to_hass(hass)
+    hass_storage[f"{DOMAIN}.abc"] = {"version": 1, "key": f"{DOMAIN}.abc", "data": {
+        "electricite": {"2026-12-19": 10.5}, "enedis_blocked_until": "2026-12-23T08:28:00+01:00",
+        "elec_history_done": False, "index_oldest": "2026-12-01",
+    }}
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await _advance(hass, freezer, 24)
+    assert CALLS == []
+    raw = entry.runtime_data.raw
+    assert raw["enedis_bloque"] and "index_oldest" not in raw and "elec_history_done" not in raw

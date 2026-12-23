@@ -199,10 +199,6 @@ class EnergieMaisonOptionsFlow(OptionsFlow):
                 vol.Optional(
                     CONF_TREND_THRESHOLD, default=cur.get(CONF_TREND_THRESHOLD, DEFAULT_TREND_THRESHOLD)
                 ): NumberSelector(NumberSelectorConfig(min=0, max=50, step=0.5, mode=NumberSelectorMode.BOX, unit_of_measurement="%")),
-                vol.Optional(
-                    CONF_CURVE_HISTORY_MONTHS,
-                    default=cur.get(CONF_CURVE_HISTORY_MONTHS, DEFAULT_CURVE_HISTORY_MONTHS),
-                ): NumberSelector(NumberSelectorConfig(min=1, max=MAX_CURVE_HISTORY_MONTHS, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="mois")),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

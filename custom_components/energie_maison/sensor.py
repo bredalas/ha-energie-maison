@@ -289,6 +289,7 @@ class StatusSensor(_Base):
             "hc_hp_depuis": d.get("hc_hp_depuis"),
             "dernier_jour_electricite": self._series(SERIES_ELEC).get("dernier_jour"),
             "dernier_jour_gaz": self._series(SERIES_GAS).get("dernier_jour"),
+            "conso_api": d.get("conso_api"),
         }
 
 

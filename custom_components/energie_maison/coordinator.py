@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_point_in_time
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -39,6 +40,10 @@ from .const import (
     ENEDIS_DAILY_HISTORY_DAYS,
     GRDF_HISTORY_DAYS,
     LIGHT_HISTORY_DAYS,
+    MAX_CALLS_PER_DAY,
+    FIRST_ATTEMPT_HOUR,
+    RETRY_DELAY_HOURS,
+    FIRST_HISTORY_DAYS,
     GRDF_MIN_HOURS_BETWEEN_LOGINS,
     SERIES_ELEC,
     SERIES_GAS,
@@ -181,6 +186,16 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.raw = await self._store.async_load() or {}
         for key in (SERIES_ELEC, "curve_hp", "curve_hc", SERIES_GAS, "gaz_m3", "index", "index_classes"):
             self.raw.setdefault(key, {})
+        # Ancienne pause de 2 h (versions < 2.0) : Conso API nous avait bloqués.
+        # On ne réessaie plus tout seul : il faudra une relance manuelle.
+        old_pause = self.raw.pop("enedis_blocked_until", None)
+        if old_pause and not self.raw.get("enedis_bloque"):
+            self.raw["enedis_bloque"] = old_pause
+        if self.raw.get("enedis_bloque") and self._enedis:
+            self._raise_blocked_issue()
+        for key in ("elec_history_done", "curve_oldest", "curve_backfill_done", "index_oldest",
+                    "index_backfill_done", "curve_unavailable_at", "index_unavailable_at"):
+            self.raw.pop(key, None)
         # Restes de MyElectricalData (retiré) : on efface
         for key in ("med_offpeak", "med_offpeak_brut", "med_checked_at"):
             self.raw.pop(key, None)
@@ -210,37 +225,8 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         today = dt_util.now().date()
         changed = False
 
-        blocked_until = self.raw.get("enedis_blocked_until")
-        if blocked_until and dt_util.now() < datetime.fromisoformat(blocked_until):
-            _LOGGER.debug("Conso API en pause jusqu'à %s", blocked_until)
-        elif self._enedis:
-            self.raw.pop("enedis_blocked_until", None)
-            try:
-                changed |= await self._update_enedis_daily(today)
-                self.errors["enedis"] = None
-            except EnedisBlocked as err:
-                self.errors["enedis"] = self._pause_enedis(err)
-            except EnedisAuthError as err:
-                raise ConfigEntryAuthFailed(
-                    "Jeton Conso API refusé : renouvelez le consentement sur conso.boris.sh"
-                ) from err
-            except EnedisError as err:
-                self.errors["enedis"] = str(err)
-                _LOGGER.warning("Enedis : %s", err)
-
-            if not self.raw.get("enedis_blocked_until"):
-                try:
-                    if self.manual_hc:
-                        changed |= await self._update_chunked("curve", today, self._fetch_curve_chunk)
-                    else:
-                        changed |= await self._update_chunked("index", today, self._fetch_index_chunk)
-                    self.errors["hc_hp"] = None
-                except EnedisBlocked as err:
-                    self.errors["hc_hp"] = self._pause_enedis(err)
-                    changed = True
-                except EnedisError as err:
-                    self.errors["hc_hp"] = str(err)
-                    _LOGGER.warning("Découpage HC/HP : %s", err)
+        if self._enedis:
+            changed |= await self._update_enedis(dt_util.now())
 
         # Au premier chargement, le gaz (connexion GRDF lente) passe en arrière-plan
         if self.has_grdf and (not self.light or not self.has_enedis):
@@ -284,6 +270,14 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         summary["sources"] = {"enedis": self.has_enedis, "grdf": self.has_grdf, "hc": self.has_hc}
         summary["prix"] = {"hp": self.prices.hp, "hc": self.prices.hc, "gaz": self.prices.gas}
         summary["mis_a_jour"] = dt_util.now().isoformat()
+        if self._enedis:
+            nxt = self.enedis_next_try(dt_util.now())
+            summary["conso_api"] = {
+                "appels_aujourdhui": self._calls_today(dt_util.now().date()),
+                "appels_max_par_jour": MAX_CALLS_PER_DAY,
+                "prochain_essai": nxt.isoformat() if nxt else None,
+                "bloque_depuis": self.raw.get("enedis_bloque"),
+            }
         if (self.sensors_have_hc is False and self.has_hc) or (
             self.sensors_have_ranges is False and self.hc_ranges
         ):
@@ -337,60 +331,149 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ----------------------------------------------------------------- Enedis
 
-    def _pause_enedis(self, err: Exception) -> str:
-        """Conso API nous freine : on arrête les appels pendant 2 h (reprise automatique)."""
-        until = dt_util.now() + timedelta(hours=2)
-        self.raw["enedis_blocked_until"] = until.isoformat()
-        _LOGGER.warning(
-            "Conso API a refusé la requête (%s). Nouvel essai après %s ; "
-            "l'historique reprendra là où il s'est arrêté.",
-            err,
-            until.strftime("%H:%M"),
-        )
-        return f"{err} – nouvel essai à {until.strftime('%H:%M')}"
+    # Règles de Conso API (https://conso.boris.sh/blocage-ip) : une requête par
+    # jour et par PRM suffit, 2 à 3 au maximum réessais compris, pas de boucle,
+    # pas de requêtes en parallèle. Un abus entraîne un blocage de l'adresse IP.
 
-    async def _update_enedis_daily(self, today: date) -> bool:
-        assert self._enedis
-        data: dict[str, float] = self.raw[SERIES_ELEC]
-        yesterday = today - timedelta(days=1)
-        fetched: dict[str, float] = {}
+    def _calls_today(self, today: date) -> int:
+        budget = self.raw.get("conso_api_appels") or {}
+        return int(budget.get("count", 0)) if budget.get("date") == today.isoformat() else 0
 
-        if not data or max(data) < yesterday.isoformat():
-            if data:
-                start = date.fromisoformat(max(data)) - timedelta(days=7)  # corrections tardives
-            else:
-                start = today - timedelta(days=LIGHT_HISTORY_DAYS if self.light else ENEDIS_DAILY_HISTORY_DAYS)
-            fetched.update(await self._daily_range(start, today))
-
-        # Historique complet (hors premier chargement)
-        if not self.light and not self.raw.get("elec_history_done"):
-            known = set(data) | set(fetched)
-            oldest = date.fromisoformat(min(known)) if known else today
-            target = today - timedelta(days=ENEDIS_DAILY_HISTORY_DAYS)
-            if oldest > target:
-                fetched.update(await self._daily_range(target, oldest))
-            self.raw["elec_history_done"] = True
-            if not fetched:
-                return True
-
-        if not fetched:
+    async def _spend_call(self, today: date) -> bool:
+        """Réserve un appel du quota du jour (enregistré AVANT l'appel, même en cas de plantage)."""
+        used = self._calls_today(today)
+        if used >= MAX_CALLS_PER_DAY:
             return False
-        data.update(fetched)
-        _LOGGER.debug("Enedis : %d jours reçus (dernier %s)", len(fetched), max(fetched))
+        self.raw["conso_api_appels"] = {"date": today.isoformat(), "count": used + 1}
+        await self._save()
         return True
 
-    async def _daily_range(self, start: date, end: date) -> dict[str, float]:
+    def enedis_next_try(self, now: datetime) -> datetime | None:
+        """Prochain moment où l'intégration s'autorise à appeler Conso API."""
+        if self.raw.get("enedis_bloque"):
+            return None
+        today = now.date()
+        data = self.raw[SERIES_ELEC]
+        yesterday = (today - timedelta(days=1)).isoformat()
+        if data and max(data) >= yesterday:
+            day = today + timedelta(days=1)  # données à jour : demain matin
+        elif self._calls_today(today) >= MAX_CALLS_PER_DAY:
+            day = today + timedelta(days=1)
+        else:
+            day = today
+        first = datetime.combine(day, time(FIRST_ATTEMPT_HOUR), now.tzinfo)
+        last = self.raw.get("enedis_dernier_essai")
+        if day == today and last:
+            first = max(first, datetime.fromisoformat(last) + timedelta(hours=RETRY_DELAY_HOURS))
+        if not data and not (last and datetime.fromisoformat(last).date() == today):
+            first = now  # première installation : tout de suite
+        return first
+
+    async def _update_enedis(self, now: datetime) -> bool:
         assert self._enedis
-        fetched: dict[str, float] = {}
-        chunk_start = start
-        while chunk_start < end:
-            chunk_end = min(chunk_start + timedelta(days=ENEDIS_DAILY_CHUNK_DAYS), end)
+        today = now.date()
+        if self.raw.get("enedis_bloque"):
+            self.errors["enedis"] = (
+                f"Conso API a bloqué ton adresse IP le {self.raw['enedis_bloque'][:10]}. "
+                "Plus aucune requête n'est envoyée. Relance avec l'action "
+                "« Mettre à jour » (option « Réessayer Enedis ») dans quelques jours."
+            )
+            return False
+        next_try = self.enedis_next_try(now)
+        if next_try is None or now < next_try:
+            return False
+        if not await self._spend_call(today):
+            return False
+        self.raw["enedis_dernier_essai"] = now.isoformat()
+        changed = True
+
+        # 1. Consommation quotidienne : UNE requête
+        data: dict[str, float] = self.raw[SERIES_ELEC]
+        if data:
+            start = max(date.fromisoformat(max(data)) - timedelta(days=3), today - timedelta(days=30))
+        else:
+            start = today - timedelta(days=FIRST_HISTORY_DAYS)
+        try:
+            fetched = await self._enedis.daily(start, today)
+            data.update(fetched)
+            self.errors["enedis"] = None
+            _LOGGER.debug("Enedis : %d jours reçus", len(fetched))
+        except EnedisBlocked as err:
+            self._mark_blocked(err)
+            return changed
+        except EnedisAuthError as err:
+            await self._save()
+            raise ConfigEntryAuthFailed(
+                "Jeton Conso API refusé : renouvelez le consentement sur conso.boris.sh"
+            ) from err
+        except EnedisNoData as err:
+            self.errors["enedis"] = f"Pas encore de données Enedis ({err}), nouvel essai plus tard"
+        except EnedisError as err:
+            self.errors["enedis"] = f"{err} – nouvel essai dans {RETRY_DELAY_HOURS} h"
+            _LOGGER.warning("Enedis : %s", err)
+            return changed
+
+        # 2. Découpage HC/HP : UNE requête de 7 jours, seulement si le quota le permet
+        split_days = self._stored_split_days()
+        last_elec = max(data) if data else None
+        if last_elec and (not split_days or split_days[-1] < last_elec) and await self._spend_call(today):
+            fetch = self._fetch_curve_chunk if self.manual_hc else self._fetch_index_chunk
             try:
-                fetched.update(await self._enedis.daily(chunk_start, chunk_end))
+                await fetch(today - timedelta(days=7), today)
+                self.errors["hc_hp"] = None
+            except EnedisBlocked as err:
+                self._mark_blocked(err)
             except EnedisNoData as err:
-                _LOGGER.debug("Pas de données quotidiennes %s→%s : %s", chunk_start, chunk_end, err)
-            chunk_start = chunk_end
-        return fetched
+                self.errors["hc_hp"] = (
+                    "Courbe de charge indisponible : activez l'enregistrement de la consommation "
+                    "horaire dans votre espace Enedis" if self.manual_hc
+                    else f"Pas d'index par période tarifaire ({err})"
+                )
+            except EnedisError as err:
+                self.errors["hc_hp"] = str(err)
+                _LOGGER.warning("Découpage HC/HP : %s", err)
+        return changed
+
+    def _mark_blocked(self, err: Exception) -> None:
+        """Blocage Cloudflare : on arrête TOUT appel jusqu'à une relance manuelle."""
+        when = dt_util.now()
+        self.raw["enedis_bloque"] = when.isoformat()
+        self.errors["enedis"] = (
+            f"{err}. Conso API a bloqué ton adresse IP : plus aucune requête n'est envoyée."
+        )
+        _LOGGER.error(
+            "Conso API a bloqué l'adresse IP (%s). L'intégration n'enverra plus aucune "
+            "requête jusqu'à une relance manuelle. Voir https://conso.boris.sh/blocage-ip",
+            err,
+        )
+        self._raise_blocked_issue()
+
+    def _raise_blocked_issue(self) -> None:
+        since = datetime.fromisoformat(self.raw["enedis_bloque"])
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            "conso_api_bloquee",
+            is_fixable=False,
+            severity=ir.IssueSeverity.ERROR,
+            translation_key="conso_api_bloquee",
+            translation_placeholders={"date": since.strftime("%d/%m/%Y")},
+            learn_more_url="https://conso.boris.sh/blocage-ip",
+        )
+
+    async def async_unblock_enedis(self) -> None:
+        self.raw.pop("enedis_bloque", None)
+        self.raw.pop("enedis_dernier_essai", None)
+        ir.async_delete_issue(self.hass, DOMAIN, "conso_api_bloquee")
+        await self._save()
+
+    def _stored_split_days(self) -> list[str]:
+        if self.manual_hc:
+            return sorted(self.raw["curve_hc"])
+        days: set[str] = set()
+        for values in (self.raw.get("index") or {}).values():
+            days |= set(values)
+        return sorted(days)
 
     async def _fetch_curve_chunk(self, start: date, end: date) -> int:
         """Mode manuel : courbe de charge classée selon les plages saisies."""
@@ -398,8 +481,7 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         days = await self._enedis.curve(start, end, self.hc_ranges)
         stored = 0
         for day, value in days.items():
-            # Jour complet seulement (≥ 95 % des points attendus)
-            if value.points >= 0.95 * value.expected:
+            if value.points >= 0.95 * value.expected:  # jour complet seulement
                 self.raw["curve_hp"][day] = round(value.hp, 4)
                 self.raw["curve_hc"][day] = round(value.hc, 4)
                 stored += 1
@@ -411,14 +493,9 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         calendar, classes = await self._enedis.index(start, end)
         known: dict[str, Any] = self.raw["index_classes"]
         if known and set(classes) - set(known):
-            _LOGGER.info(
-                "Option tarifaire modifiée (%s -> %s) : l'historique HC/HP est recalculé",
-                ", ".join(known), ", ".join(classes),
-            )
+            _LOGGER.info("Option tarifaire modifiée : l'historique HC/HP repart de zéro")
             self.raw["index"] = {}
             known.clear()
-            self.raw.pop("index_backfill_done", None)
-            self.raw.pop("index_oldest", None)
         stored = 0
         for cid, c in classes.items():
             known[cid] = {"label": c["label"], "kind": c["kind"]}
@@ -427,87 +504,7 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             values.update(c["values"])
         if calendar:
             self.raw["index_calendrier"] = calendar
-        return stored if classes else 0
-
-    def _stored_days(self, prefix: str) -> list[str]:
-        if prefix == "curve":
-            return sorted(self.raw["curve_hc"])
-        days: set[str] = set()
-        for values in (self.raw.get("index") or {}).values():
-            days |= set(values)
-        return sorted(days)
-
-    async def _update_chunked(self, prefix: str, today: date, fetch) -> bool:
-        """Récupère les 7-jours récents, puis rattrape l'historique petit à petit."""
-        changed = False
-        unavailable = self.raw.get(f"{prefix}_unavailable_at")
-        if unavailable and dt_util.now() - datetime.fromisoformat(unavailable) < timedelta(hours=24):
-            return False
-
-        stored = self._stored_days(prefix)
-        if stored and stored[-1] >= (today - timedelta(days=1)).isoformat() and self.raw.get(f"{prefix}_backfill_done"):
-            return False
-
-        # 1. Jours récents (avec recouvrement d'un jour pour les index)
-        last = date.fromisoformat(stored[-1]) if stored else today - timedelta(days=8)
-        start = max(last if prefix == "index" else last + timedelta(days=1), today - timedelta(days=28))
-        try:
-            while start < today:
-                end = min(start + timedelta(days=ENEDIS_CURVE_CHUNK_DAYS), today)
-                changed |= await fetch(start, end) > 0
-                start = end
-        except EnedisNoData as err:
-            if not stored:
-                self.raw[f"{prefix}_unavailable_at"] = dt_util.now().isoformat()
-                await self._save()
-                if prefix == "curve":
-                    raise EnedisError(
-                        "Courbe de charge indisponible : activez l'enregistrement de la "
-                        "consommation horaire dans votre espace client Enedis"
-                    ) from err
-                raise EnedisError(
-                    "Enedis ne fournit pas d'index par période tarifaire pour ce compteur. "
-                    "Saisissez vos heures creuses dans les options pour utiliser la courbe de charge."
-                ) from err
-            _LOGGER.debug("%s récent pas encore disponible : %s", prefix, err)
-        self.raw.pop(f"{prefix}_unavailable_at", None)
-
-        # 2. Rattrapage progressif de l'historique
-        if self.light or self.raw.get(f"{prefix}_backfill_done"):
-            return changed
-        stored = self._stored_days(prefix)
-        limit = today - timedelta(days=30 * min(self.curve_months, 24))
-        oldest = date.fromisoformat(self.raw.get(f"{prefix}_oldest") or (stored[0] if stored else today.isoformat()))
-        empty_in_a_row = 0
-        for _ in range(ENEDIS_CURVE_CHUNKS_PER_UPDATE):
-            if oldest <= limit:
-                self.raw[f"{prefix}_backfill_done"] = True
-                break
-            start = max(oldest - timedelta(days=ENEDIS_CURVE_CHUNK_DAYS), limit)
-            # Les index ont besoin du jour d'avant pour calculer une différence
-            end = oldest + timedelta(days=1) if prefix == "index" else oldest
-            try:
-                got = await fetch(start, end)
-            except EnedisNoData:
-                got = 0
-                if empty_in_a_row == 0:
-                    # Semaine à cheval sur le début de l'historique : jour par jour
-                    day = start
-                    while day < oldest:
-                        try:
-                            got += await fetch(day, day + timedelta(days=1))
-                        except EnedisNoData:
-                            pass
-                        day += timedelta(days=1)
-            changed = True
-            oldest = start
-            self.raw[f"{prefix}_oldest"] = oldest.isoformat()
-            empty_in_a_row = 0 if got else empty_in_a_row + 1
-            if empty_in_a_row >= 3:  # avant la mise en service / l'activation
-                self.raw[f"{prefix}_backfill_done"] = True
-                break
-        return changed
-
+        return stored
 
     # ------------------------------------------------------------------- GRDF
 

@@ -73,7 +73,6 @@ Si la détection automatique ne fonctionne pas pour votre compteur, cochez « Ca
 
 - **Prix HP, HC, gaz** (€/kWh TTC, hors abonnement). Ils activent les capteurs de coût. En option Base, seul le prix HP compte.
 - **Seuil « stable »** (5 % par défaut). En dessous de cette variation, la tendance est *stable*.
-- **Historique HC/HP** : de 1 à 24 mois. Il se récupère par blocs de 7 jours, en douceur : environ 4 mois par mise à jour, toutes les 3 heures.
 
 ## Comparaisons
 
@@ -122,15 +121,20 @@ Les statistiques `energie_maison:electricite_hp`, `energie_maison:electricite_hc
 
 ## Service
 
-`energie_maison.mettre_a_jour` relance la récupération. Options :
+`energie_maison.mettre_a_jour` relance la récupération, dans la limite de 3 requêtes Conso API par jour. Options :
 - `forcer_grdf: true` pour se reconnecter à GRDF tout de suite ;
-- `recalculer_heures_creuses: true` pour tout re-télécharger.
+- `recalculer_heures_creuses: true` pour effacer le découpage HC/HP (les 7 derniers jours reviennent au prochain passage) ;
+- `reessayer_enedis: true` pour autoriser de nouveau les requêtes après un blocage de Conso API.
 
 ## Bon à savoir
 
-- Enedis publie la veille vers 8 h, parfois un peu plus tard. GRDF a souvent 2 à 3 jours de retard. L'intégration vérifie toutes les 3 heures, et se connecte à GRDF au plus une fois toutes les 8 heures.
-- La configuration se termine vite : seuls 13 mois sont chargés au départ. Les 3 ans d'historique, le découpage HC/HP et le gaz arrivent ensuite en arrière-plan.
-- Les appels à Conso API sont espacés (1 par seconde). Si Conso API refuse les requêtes (page d'erreur « Cloudflare »), l'intégration fait une pause de 2 heures, puis reprend là où elle s'était arrêtée. Le message d'erreur de la carte indique l'heure du prochain essai.
+- Enedis publie la veille dans la matinée, parfois plus tard. GRDF a souvent 2 à 3 jours de retard et l'intégration s'y connecte au plus une fois toutes les 8 heures.
+- **Respect des règles de Conso API** ([blocage IP](https://conso.boris.sh/blocage-ip)) : Conso API repose sur des quotas Enedis partagés et bloque l'adresse IP des clients trop gourmands, parfois pour des mois. L'intégration envoie donc **au plus 3 requêtes par jour**. Le compteur est conservé même après un redémarrage, et une relance manuelle ne permet pas de le dépasser.
+  - Un passage par jour à partir de 10 h : la consommation de la veille, puis les index HP/HC des 7 derniers jours.
+  - Si la veille n'est pas encore publiée, un seul nouvel essai 5 heures plus tard. Sinon, ce sera le lendemain.
+  - Jamais de requêtes en parallèle, ni de réessai immédiat.
+- **Historique** : à l'installation, une seule requête récupère un an de consommation quotidienne. Les comparaisons « l'an dernier » sont complètes au bout d'un an. Il n'y a pas de rattrapage automatique au-delà, pour ne pas multiplier les requêtes.
+- **Si Conso API bloque votre adresse IP** (erreur « HTTP 403 Attention Required | Cloudflare ») : l'intégration n'envoie **plus aucune requête** et affiche une alerte dans *Paramètres → Réparations*. Le gaz et les données déjà récupérées restent disponibles. Attendez plusieurs jours, puis lancez l'action *Énergie Maison : Mettre à jour* avec l'option **Réessayer Enedis**. Si votre fournisseur d'accès partage votre adresse IP entre plusieurs clients (CGNAT), le blocage peut venir d'un autre utilisateur.
 - Si le jeton Conso API expire, Home Assistant demande d'en saisir un nouveau.
 - La connexion à GRDF dépend de leur site : si GRDF le modifie, pygazpar peut cesser de fonctionner jusqu'à sa mise à jour.
 - Pour voir les réponses brutes :

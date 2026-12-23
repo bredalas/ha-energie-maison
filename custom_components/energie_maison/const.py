@@ -38,7 +38,7 @@ GRDF_HISTORY_DAYS = 3 * 365
 LIGHT_HISTORY_DAYS = 400  # premier chargement : de quoi comparer à l'an dernier
 
 # Rafraîchissement
-UPDATE_INTERVAL_HOURS = 3
+UPDATE_INTERVAL_HOURS = 1  # vérification locale ; les appels Enedis sont plafonnés à part
 GRDF_MIN_HOURS_BETWEEN_LOGINS = 8
 
 # Séries stockées (kWh par jour, clé = date ISO)
@@ -78,3 +78,9 @@ TREND_DOWN = "baisse"
 TREND_STABLE = "stable"
 
 CARD_URL = f"/{DOMAIN}/energie-maison-card.js"
+
+# Conso API : règles d'usage (https://conso.boris.sh/blocage-ip)
+MAX_CALLS_PER_DAY = 3  # tous types confondus, réessais compris
+FIRST_ATTEMPT_HOUR = 10  # Enedis publie la veille dans la matinée
+RETRY_DELAY_HOURS = 5  # un seul réessai dans la journée si la veille manque
+FIRST_HISTORY_DAYS = 365  # première installation : une seule requête d'un an

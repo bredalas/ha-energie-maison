@@ -51,12 +51,10 @@
           "prix_hc": "Prix heures creuses",
           "prix_gaz": "Prix du gaz",
           "seuil_tendance": "Seuil « stable » (± %)",
-          "historique_courbe_mois": "Historique HC/HP à récupérer",
           "hc_hp_par_courbe": "Calculer HP/HC avec la courbe de charge"
         },
         "data_description": {
           "seuil_tendance": "En dessous de cette variation, la tendance est « stable ».",
-          "historique_courbe_mois": "Le découpage HC/HP est récupéré petit à petit, par semaines (24 mois maximum chez Enedis).",
           "heures_creuses": "Telles qu'indiquées sur votre facture ou votre espace Enedis, par ex. 22:00-06:00 ou 01:30-07:30; 12:30-14:30. Elles servent à afficher la période en cours et ses horaires ; le calcul HP/HC reste automatique. Laisser vide si vous êtes en Base.",
           "hc_hp_par_courbe": "Seulement si la détection automatique ne marche pas pour votre compteur : utilise vos plages et la courbe de charge (à activer chez Enedis)."
         }
@@ -69,7 +67,7 @@
   "services": {
     "mettre_a_jour": {
       "name": "Mettre à jour",
-      "description": "Relance la récupération Enedis et GRDF.",
+      "description": "Relance la récupération. Les appels à Conso API restent limités à 3 par jour.",
       "fields": {
         "forcer_grdf": {
           "name": "Forcer GRDF",
@@ -77,9 +75,19 @@
         },
         "recalculer_heures_creuses": {
           "name": "Recalculer HC/HP",
-          "description": "Efface et récupère à nouveau tout le découpage HC/HP."
+          "description": "Efface le découpage HC/HP ; les 7 derniers jours seront récupérés au prochain appel."
+        },
+        "reessayer_enedis": {
+          "name": "Réessayer Enedis",
+          "description": "Après un blocage de Conso API, autorise de nouveau les requêtes (3 par jour au maximum). À n'utiliser qu'après plusieurs jours."
         }
       }
+    }
+  },
+  "issues": {
+    "conso_api_bloquee": {
+      "title": "Conso API a bloqué votre adresse IP",
+      "description": "Depuis le {date}, Conso API refuse les requêtes de votre connexion (erreur Cloudflare 403). Énergie Maison n'envoie plus aucune requête pour ne pas prolonger le blocage. Le gaz et les données déjà récupérées restent disponibles.\n\nAttendez plusieurs jours, puis lancez l'action « Énergie Maison : Mettre à jour » avec l'option « Réessayer Enedis ». Si votre fournisseur d'accès partage votre adresse IP entre plusieurs clients, le blocage peut venir d'un autre utilisateur."
     }
   }
 }

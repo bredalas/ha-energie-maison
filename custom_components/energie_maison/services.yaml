@@ -8,3 +8,7 @@ mettre_a_jour:
       default: false
       selector:
         boolean:
+    reessayer_enedis:
+      default: false
+      selector:
+        boolean:

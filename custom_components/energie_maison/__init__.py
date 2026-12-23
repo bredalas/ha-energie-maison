@@ -43,6 +43,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 coordinator.force_grdf = True
             if call.data.get("recalculer_heures_creuses"):
                 await coordinator.async_reset_curve()
+            if call.data.get("reessayer_enedis"):
+                await coordinator.async_unblock_enedis()
             await coordinator.async_refresh()
 
     hass.services.async_register(
@@ -53,6 +55,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             {
                 vol.Optional("forcer_grdf", default=False): cv.boolean,
                 vol.Optional("recalculer_heures_creuses", default=False): cv.boolean,
+                vol.Optional("reessayer_enedis", default=False): cv.boolean,
             }
         ),
     )

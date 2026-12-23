@@ -444,7 +444,7 @@ def split_from_index(
 # --------------------------------------------------------------------------
 
 class ConsoApiClient:
-    """Appels à Conso API (5 req/s et 10 000 req/h max, partagés)."""
+    """Appels à Conso API : une requête à la fois, sans réessai (le quota est géré par le coordinateur)."""
 
     def __init__(self, session: aiohttp.ClientSession, token: str, prm: str) -> None:
         self._session = session
@@ -463,46 +463,36 @@ class ConsoApiClient:
             "Accept": "application/json",
             "User-Agent": "home-assistant-energie-maison",
         }
-        async with self._lock:  # une requête à la fois, 1 par seconde
-            for attempt in range(3):
-                try:
-                    async with self._session.get(
-                        f"{CONSO_API_URL}/{api_type}",
-                        params=params,
-                        headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=60),
-                    ) as resp:
-                        text = await resp.text()
-                        status = resp.status
-                except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-                    if attempt == 2:
-                        raise EnedisError(f"Conso API injoignable : {err}") from err
-                    await asyncio.sleep(2 * (attempt + 1))
-                    continue
-                finally:
-                    await asyncio.sleep(1.0)
+        async with self._lock:  # une requête à la fois, jamais en parallèle
+            # Une seule tentative : pas de réessai immédiat (règles de Conso API)
+            try:
+                async with self._session.get(
+                    f"{CONSO_API_URL}/{api_type}",
+                    params=params,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=60),
+                ) as resp:
+                    text = await resp.text()
+                    status = resp.status
+            except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+                raise EnedisError(f"Conso API injoignable : {err}") from err
+            finally:
+                await asyncio.sleep(2)
 
-                if status == 200:
-                    try:
-                        return json.loads(text)
-                    except ValueError as err:
-                        raise EnedisError("Réponse JSON invalide") from err
-                message, is_html = describe_error(status, text)
-                if is_html and status in (403, 429, 503, 520, 521, 522, 524):
-                    # Page d'erreur du pare-feu, pas de l'API : on ne réessaie pas tout de suite
-                    raise EnedisBlocked(message)
-                if status == 429:
-                    raise EnedisBlocked(message)
-                if status in (401, 403):
-                    raise EnedisAuthError(message)
-                if status in (400, 404):
-                    # 400 : pas de données (courbe non activée, dates hors historique…)
-                    raise EnedisNoData(message)
-                if status in (500, 502, 503, 504) and attempt < 2:
-                    await asyncio.sleep(5 * (attempt + 1))
-                    continue
-                raise EnedisError(message)
-        raise EnedisError("Échec après plusieurs tentatives")
+        if status == 200:
+            try:
+                return json.loads(text)
+            except ValueError as err:
+                raise EnedisError("Réponse JSON invalide") from err
+        message, is_html = describe_error(status, text)
+        if (is_html and status in (403, 429, 503, 520, 521, 522, 524)) or status == 429:
+            raise EnedisBlocked(message)
+        if status in (401, 403):
+            raise EnedisAuthError(message)
+        if status in (400, 404):
+            # 400 : pas de données (courbe non activée, dates hors historique…)
+            raise EnedisNoData(message)
+        raise EnedisError(message)
 
     async def daily(self, start: date, end: date) -> dict[str, float]:
         """kWh par jour sur [start, end[."""
