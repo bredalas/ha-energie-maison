@@ -40,6 +40,7 @@ LIGHT_HISTORY_DAYS = 400  # premier chargement : de quoi comparer à l'an dernie
 # Rafraîchissement
 UPDATE_INTERVAL_HOURS = 1  # vérification locale ; les appels Enedis sont plafonnés à part
 GRDF_MIN_HOURS_BETWEEN_LOGINS = 8
+GRDF_MAX_LOGINS_PER_DAY = 2  # connexions à l'espace client GRDF, réessais compris
 
 # Séries stockées (kWh par jour, clé = date ISO)
 SERIES_ELEC = "electricite"

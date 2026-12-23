@@ -277,3 +277,51 @@ async def test_old_pause_becomes_block(recorder_mock, hass, enable_custom_integr
     assert CALLS == []
     raw = entry.runtime_data.raw
     assert raw["enedis_bloque"] and "index_oldest" not in raw and "elec_history_done" not in raw
+
+
+@pytest.mark.freeze_time("2026-12-20 13:00:00+00:00")
+async def test_grdf_logins_are_limited(recorder_mock, hass, enable_custom_integrations, aioclient_mock, freezer) -> None:
+    from custom_components.energie_maison.grdf import GrdfAuthError
+
+    logins: list[str] = []
+    state = {"bad_password": False}
+
+    def counting_grdf(user, pwd, pce, start, end):
+        logins.append(dt_util.now().date().isoformat())
+        if state["bad_password"]:
+            raise GrdfAuthError("mot de passe")
+        # GRDF en retard de 3 jours : l'intégration voudrait réessayer souvent
+        energy, d = {}, start
+        while d <= end - timedelta(days=3):
+            energy[d.isoformat()] = 40.0
+            d += timedelta(days=1)
+        return energy, {}
+
+    await _setup_hass(hass, aioclient_mock)
+    with patch("custom_components.energie_maison.config_flow.fetch_daily", side_effect=counting_grdf), patch(
+        "custom_components.energie_maison.coordinator.fetch_daily", side_effect=counting_grdf
+    ), patch("custom_components.energie_maison.enedis.asyncio.sleep"):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], GOOD)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        logins.clear()
+
+        for _ in range(4):
+            await _advance(hass, freezer, 12)
+            for _ in range(5):  # « Forcer GRDF » à répétition
+                await hass.services.async_call(DOMAIN, "mettre_a_jour", {"forcer_grdf": True}, blocking=True)
+            await _advance(hass, freezer, 12)
+        per_day: dict[str, int] = {}
+        for day in logins:
+            per_day[day] = per_day.get(day, 0) + 1
+        # Une connexion réussie par jour, puis plus rien jusqu'au lendemain
+        assert per_day and max(per_day.values()) == 1, per_day
+
+        # Mot de passe refusé : une seule tentative, puis plus rien
+        state["bad_password"] = True
+        await _advance(hass, freezer, 24)
+        tried = len(logins)
+        await _advance(hass, freezer, 72)
+        assert len(logins) == tried
+        errors = hass.states.get("sensor.energie_maison_mise_a_jour").attributes["erreurs"]
+        assert "Forcer GRDF" in errors["grdf"]

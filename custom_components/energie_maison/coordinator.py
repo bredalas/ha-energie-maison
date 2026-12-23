@@ -44,6 +44,7 @@ from .const import (
     FIRST_ATTEMPT_HOUR,
     RETRY_DELAY_HOURS,
     FIRST_HISTORY_DAYS,
+    GRDF_MAX_LOGINS_PER_DAY,
     GRDF_MIN_HOURS_BETWEEN_LOGINS,
     SERIES_ELEC,
     SERIES_GAS,
@@ -231,10 +232,14 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Au premier chargement, le gaz (connexion GRDF lente) passe en arrière-plan
         if self.has_grdf and (not self.light or not self.has_enedis):
             try:
-                changed |= await self._update_grdf(today)
-                self.errors["grdf"] = None
+                if await self._update_grdf(today):
+                    changed = True
+                    self.errors["grdf"] = None
             except GrdfAuthError as err:
-                self.errors["grdf"] = f"Identifiants GRDF refusés : {err}"
+                self.errors["grdf"] = (
+                    f"Identifiants GRDF refusés ({err}) : plus aucune connexion n'est tentée. "
+                    "Corrigez-les puis lancez l'action « Mettre à jour » avec « Forcer GRDF »."
+                )
                 _LOGGER.error("GRDF : identifiants refusés (%s)", err)
             except GrdfError as err:
                 self.errors["grdf"] = str(err)
@@ -508,38 +513,64 @@ class EnergieMaisonCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # ------------------------------------------------------------------- GRDF
 
+    def _grdf_logins_today(self, today: date) -> int:
+        budget = self.raw.get("grdf_connexions") or {}
+        return int(budget.get("count", 0)) if budget.get("date") == today.isoformat() else 0
+
     async def _update_grdf(self, today: date) -> bool:
+        """Connexion à l'espace client GRDF : 2 par jour au maximum, 8 h d'écart minimum."""
+        if self.raw.get("grdf_bloque"):
+            self.errors["grdf"] = (
+                "Identifiants GRDF refusés : plus aucune connexion n'est tentée. "
+                "Corrigez-les puis lancez l'action « Mettre à jour » avec « Forcer GRDF »."
+            )
+            if not self.force_grdf:
+                return False
+            self.raw.pop("grdf_bloque", None)
         data: dict[str, float] = self.raw[SERIES_GAS]
         now = dt_util.now()
-        last_try = self.raw.get("grdf_last_try")
-        history_needed = not self.light and not self.raw.get("gaz_history_done")
-        if not self.force_grdf and not history_needed:
-            if data and max(data) >= (today - timedelta(days=1)).isoformat():
+        # Déjà récupéré aujourd'hui : on ne rappelle pas GRDF avant demain (même en forçant)
+        if self.raw.get("grdf_recupere_le") == today.isoformat():
+            self.force_grdf = False
+            return False
+        if not self.force_grdf:
+            # GRDF publie au mieux J-2 : inutile de se connecter si on l'a déjà
+            if data and max(data) >= (today - timedelta(days=2)).isoformat():
                 return False
+            last_try = self.raw.get("grdf_last_try")
             if last_try and now - datetime.fromisoformat(last_try) < timedelta(
                 hours=GRDF_MIN_HOURS_BETWEEN_LOGINS
             ):
                 return False
         self.force_grdf = False
+        if self._grdf_logins_today(today) >= GRDF_MAX_LOGINS_PER_DAY:
+            return False
+        # Enregistré AVANT la connexion : un plantage ou un redémarrage ne fait pas recommencer
+        self.raw["grdf_connexions"] = {"date": today.isoformat(), "count": self._grdf_logins_today(today) + 1}
         self.raw["grdf_last_try"] = now.isoformat()
+        await self._save()
 
-        if history_needed:
-            start = today - timedelta(days=GRDF_HISTORY_DAYS)
-        elif data:
-            start = date.fromisoformat(max(data)) - timedelta(days=14)
+        if not data or not self.raw.get("gaz_history_done"):
+            start = today - timedelta(days=GRDF_HISTORY_DAYS)  # une seule connexion pour l'historique
         else:
-            start = today - timedelta(days=LIGHT_HISTORY_DAYS if self.light else GRDF_HISTORY_DAYS)
-        energy, volume = await self.hass.async_add_executor_job(
-            fetch_daily,
-            self.entry.data[CONF_GRDF_USERNAME],
-            self.entry.data[CONF_GRDF_PASSWORD],
-            self.entry.data[CONF_GRDF_PCE],
-            start,
-            today,
-        )
+            start = date.fromisoformat(max(data)) - timedelta(days=14)
+        try:
+            energy, volume = await self.hass.async_add_executor_job(
+                fetch_daily,
+                self.entry.data[CONF_GRDF_USERNAME],
+                self.entry.data[CONF_GRDF_PASSWORD],
+                self.entry.data[CONF_GRDF_PCE],
+                start,
+                today,
+            )
+        except GrdfAuthError:
+            # Ne pas insister avec un mauvais mot de passe : risque de verrouillage du compte
+            self.raw["grdf_bloque"] = now.isoformat()
+            await self._save()
+            raise
         data.update(energy)
         self.raw["gaz_m3"].update(volume)
-        if not self.light:
-            self.raw["gaz_history_done"] = True
+        self.raw["gaz_history_done"] = True
+        self.raw["grdf_recupere_le"] = today.isoformat()
         _LOGGER.debug("GRDF : %d jours reçus", len(energy))
         return True

@@ -128,7 +128,8 @@ Les statistiques `energie_maison:electricite_hp`, `energie_maison:electricite_hc
 
 ## Bon à savoir
 
-- Enedis publie la veille dans la matinée, parfois plus tard. GRDF a souvent 2 à 3 jours de retard et l'intégration s'y connecte au plus une fois toutes les 8 heures.
+- Enedis publie la veille dans la matinée, parfois plus tard. GRDF a souvent 2 à 3 jours de retard.
+- **Gaz** : une seule connexion réussie à l'espace GRDF par jour, puis plus rien jusqu'au lendemain, même avec « Forcer GRDF ». En cas d'échec : 2 tentatives par jour au maximum, à 8 heures d'intervalle. Si le mot de passe est refusé, l'intégration s'arrête aussitôt (pour ne pas risquer le verrouillage du compte) jusqu'à une relance avec « Forcer GRDF ».
 - **Respect des règles de Conso API** ([blocage IP](https://conso.boris.sh/blocage-ip)) : Conso API repose sur des quotas Enedis partagés et bloque l'adresse IP des clients trop gourmands, parfois pour des mois. L'intégration envoie donc **au plus 3 requêtes par jour**. Le compteur est conservé même après un redémarrage, et une relance manuelle ne permet pas de le dépasser.
   - Un passage par jour à partir de 10 h : la consommation de la veille, puis les index HP/HC des 7 derniers jours.
   - Si la veille n'est pas encore publiée, un seul nouvel essai 5 heures plus tard. Sinon, ce sera le lendemain.
